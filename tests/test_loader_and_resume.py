@@ -1,0 +1,81 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from polyglot_asr.data.loaders import extract_duration_without_decoding
+from polyglot_asr.eval import runner
+
+
+def test_extract_duration_prefers_metadata_without_decoding():
+    assert extract_duration_without_decoding({"duration": 3.25}) == pytest.approx(3.25)
+    assert extract_duration_without_decoding({"num_samples": 32000}, default_sr=16000) == pytest.approx(2.0)
+    assert extract_duration_without_decoding(
+        {"audio": {"array": [0.0] * 16000, "sampling_rate": 16000}}
+    ) == pytest.approx(1.0)
+
+
+def test_eval_runner_reuses_model_and_auto_resumes(tmp_path: Path, monkeypatch):
+    created_backends = []
+    closed_backends = []
+    transcribe_calls = []
+
+    class FakeDataset(list):
+        def __getitem__(self, key):
+            if key == "text":
+                return [row["text"] for row in self]
+            if key == "duration":
+                return [row["duration"] for row in self]
+            return super().__getitem__(key)
+
+    class FakeBackend:
+        def __init__(self, model_cfg):
+            self.name = model_cfg["name"]
+            created_backends.append(self.name)
+
+        def transcribe(self, dataset, suite_name: str):
+            transcribe_calls.append((self.name, suite_name))
+            return [row["text"] for row in dataset], 0.1
+
+        def close(self):
+            closed_backends.append(self.name)
+
+    def fake_load_asr_split(dataset_name, split="test", **kwargs):
+        return FakeDataset(
+            [
+                {"text": "我喜欢 Python", "duration": 2.0, "audio": {"array": [], "sampling_rate": 16000}},
+                {"text": "今天 remote work", "duration": 2.0, "audio": {"array": [], "sampling_rate": 16000}},
+            ]
+        )
+
+    monkeypatch.setattr(runner, "_create_backend", FakeBackend)
+    monkeypatch.setattr(runner, "load_asr_split", fake_load_asr_split)
+
+    out_dir = tmp_path / "exp0"
+    cfg = {
+        "experiment_name": "exp0_test",
+        "output_dir": str(out_dir),
+        "models": [{"name": "m1", "backend": "whisper_hf", "model_id": "dummy"}],
+        "eval_suites": [
+            {"name": "ascend_test", "dataset": "ascend", "split": "test"},
+            {"name": "fleurs_zh_test", "dataset": "fleurs_zh", "split": "test"},
+        ],
+        "normalizer": {"convert_t2s": False},
+    }
+
+    # First run: backend loaded ONCE for 2 suites, then closed
+    summary = runner.run_eval_config(cfg, resume=True)
+    assert created_backends == ["m1"]
+    assert closed_backends == ["m1"]
+    assert transcribe_calls == [("m1", "ascend_test"), ("m1", "fleurs_zh_test")]
+    assert summary["results"]["m1"]["ascend_test"]["mer_pct"] == 0.0
+    assert (out_dir / "eval_summary.json").exists()
+    assert (out_dir / "predictions" / "m1__ascend_test.jsonl").exists()
+
+    # Second run with resume=True: zero new model loads or transcriptions
+    created_backends.clear()
+    transcribe_calls.clear()
+    summary2 = runner.run_eval_config(cfg, resume=True)
+    assert created_backends == []
+    assert transcribe_calls == []
+    assert json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))["results"] == summary2["results"]

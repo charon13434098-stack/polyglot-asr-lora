@@ -1,7 +1,8 @@
-"""Unified Hugging Face dataset loaders with standardized (audio, text, duration, source) schema."""
+"""Unified Hugging Face dataset loaders with zero-decode metadata standardization (OOM-safe on Colab)."""
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 from dataclasses import dataclass
@@ -64,6 +65,60 @@ def _detect_text_column(column_names: list[str], spec: DatasetSpec) -> str:
     raise KeyError(f"Cannot locate text column for '{spec.name}'. Columns: {column_names}")
 
 
+def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
+    """Read audio duration from compressed header without decoding PCM samples into RAM."""
+    raw_bytes = audio_entry.get("bytes")
+    path = audio_entry.get("path")
+    if raw_bytes or (path and os.path.exists(path)):
+        import soundfile as sf
+
+        if raw_bytes:
+            try:
+                with io.BytesIO(raw_bytes) as buf:
+                    return float(sf.info(buf).duration)
+            except Exception:
+                pass
+        if path and os.path.exists(path):
+            try:
+                return float(sf.info(path).duration)
+            except Exception:
+                pass
+    # Fallback: if audio was already decoded (e.g., synthetic in-memory test dataset)
+    arr = audio_entry.get("array")
+    sr = audio_entry.get("sampling_rate")
+    if arr is not None and sr:
+        return float(len(arr)) / float(sr)
+    return 0.0
+
+
+def extract_duration_without_decoding(
+    example: dict[str, Any],
+    audio_col: str = "audio",
+    default_sr: int = 16000,
+) -> float:
+    """Compute utterance duration using metadata columns first, falling back to audio header."""
+    if "duration" in example and example["duration"] is not None:
+        try:
+            dur = float(example["duration"])
+            if dur > 0.0:
+                return dur
+        except (TypeError, ValueError):
+            pass
+
+    if "num_samples" in example and example["num_samples"] is not None:
+        try:
+            ns = float(example["num_samples"])
+            if ns > 0.0:
+                return ns / float(default_sr)
+        except (TypeError, ValueError):
+            pass
+
+    audio_entry = example.get(audio_col)
+    if isinstance(audio_entry, dict):
+        return _header_duration_sec(audio_entry)
+    return 0.0
+
+
 def _load_hf_dataset_safe(hf_id: str, config: str | None, split: str, token: str | None):
     """Load HF dataset cleanly, supporting both parquet-native and script-based repos."""
     from datasets import load_dataset
@@ -99,7 +154,7 @@ def load_asr_split(
     optional: bool = False,
     datasets_cfg: dict[str, Any] | None = None,
 ):
-    """Load and standardize an ASR dataset split to columns: audio (16kHz), text, duration, source."""
+    """Load and standardize an ASR split to (audio [lazy 16kHz], text, duration, source) without RAM spikes."""
     from datasets import Audio
 
     cfg = datasets_cfg or resolve_datasets_config()
@@ -118,6 +173,7 @@ def load_asr_split(
         except ValueError:
             if split in {"validation", "test"}:
                 full = _load_hf_dataset_safe(spec.hf_id, spec.config, "train", token)
+                full = _disable_audio_decoding(full, spec.audio_column)
                 if spec.language_filter:
                     full = _filter_by_language(full, spec.language_filter)
                 split_res = full.train_test_split(test_size=0.15, seed=seed)
@@ -140,10 +196,15 @@ def load_asr_split(
             return None
         raise
 
-    if spec.language_filter and "train" == split:
-        ds = _filter_by_language(ds, spec.language_filter)
-    elif spec.language_filter and split != "train":
-        # Safe no-op if already filtered above
+    audio_col = spec.audio_column
+    if audio_col not in ds.column_names:
+        raise KeyError(f"Audio column '{audio_col}' not found in {dataset_name}: {ds.column_names}")
+
+    # CRITICAL: disable audio decoding during metadata standardization & filtering so we NEVER
+    # materialize thousands of uncompressed float64 waveforms into Arrow RAM/cache (prevents Colab OOM).
+    ds = _disable_audio_decoding(ds, audio_col)
+
+    if spec.language_filter:
         ds = _filter_by_language(ds, spec.language_filter)
 
     limit = max_samples
@@ -153,30 +214,51 @@ def load_asr_split(
         ds = ds.shuffle(seed=seed).select(range(limit))
 
     text_col = _detect_text_column(ds.column_names, spec)
-    audio_col = spec.audio_column
-    if audio_col not in ds.column_names:
-        raise KeyError(f"Audio column '{audio_col}' not found in {dataset_name}: {ds.column_names}")
+    has_duration_col = "duration" in ds.column_names
+    has_num_samples_col = "num_samples" in ds.column_names
 
-    ds = ds.cast_column(audio_col, Audio(sampling_rate=sr))
+    # Build lightweight metadata columns purely in Python without copying audio blobs
+    texts = [str(t or "").strip() for t in ds[text_col]]
+    if has_duration_col:
+        durations = [float(d or 0.0) for d in ds["duration"]]
+    elif has_num_samples_col:
+        durations = [float(ns or 0.0) / float(sr) for ns in ds["num_samples"]]
+    else:
+        durations = [_header_duration_sec(a) if isinstance(a, dict) else 0.0 for a in ds[audio_col]]
 
-    def _standardize(example: dict[str, Any]) -> dict[str, Any]:
-        audio = example[audio_col]
-        arr = audio["array"]
-        sample_rate = audio["sampling_rate"]
-        duration = float(len(arr)) / float(sample_rate) if sample_rate else 0.0
-        text = str(example[text_col] or "").strip()
-        return {
-            "audio": audio,
-            "text": text,
-            "duration": duration,
-            "source": dataset_name,
-        }
+    keep_indices = [
+        idx
+        for idx, (txt, dur) in enumerate(zip(texts, durations))
+        if txt and (min_dur <= dur <= max_dur)
+    ]
 
-    remove_cols = [c for c in ds.column_names if c not in {audio_col}]
-    ds = ds.map(_standardize, remove_columns=remove_cols)
-    ds = ds.filter(
-        lambda ex: bool(ex["text"]) and (min_dur <= ex["duration"] <= max_dur),
-    )
+    if len(keep_indices) < len(ds):
+        ds = ds.select(keep_indices)
+        texts = [texts[i] for i in keep_indices]
+        durations = [durations[i] for i in keep_indices]
+
+    # Strip all non-audio columns (zero-copy Arrow drop), then attach standardized lightweight columns
+    drop_cols = [c for c in ds.column_names if c != audio_col]
+    if drop_cols:
+        ds = ds.remove_columns(drop_cols)
+    if audio_col != "audio":
+        ds = ds.rename_column(audio_col, "audio")
+
+    ds = ds.add_column("text", texts)
+    ds = ds.add_column("duration", durations)
+    ds = ds.add_column("source", [dataset_name] * len(texts))
+
+    # Re-enable lazy 16kHz decoding ONLY after filtering so audio decodes on-the-fly per batch
+    ds = ds.cast_column("audio", Audio(sampling_rate=sr, decode=True))
+    logger.info("Prepared '%s' (%s): %d utterances (lazy 16kHz decoding)", dataset_name, split, len(ds))
+    return ds
+
+
+def _disable_audio_decoding(ds, audio_col: str):
+    from datasets import Audio
+
+    if audio_col in ds.column_names:
+        return ds.cast_column(audio_col, Audio(decode=False))
     return ds
 
 
@@ -191,8 +273,10 @@ def _filter_by_language(ds, allowed_tags: list[str]):
     if lang_col is None:
         return ds
 
-    def _matches(example: dict[str, Any]) -> bool:
-        val = str(example.get(lang_col, "")).lower().strip()
-        return any(tag in val for tag in allowed)
-
-    return ds.filter(_matches)
+    vals = ds[lang_col]
+    keep = [
+        idx
+        for idx, v in enumerate(vals)
+        if any(tag in str(v or "").lower().strip() for tag in allowed)
+    ]
+    return ds.select(keep)
