@@ -36,37 +36,50 @@ def format_qwen3_target(text: str, source: str = "ascend") -> str:
 
 @dataclass
 class Qwen3ASRLoRACollator:
-    """Formats Qwen3-ASR audio + transcript pairs and masks prompt tokens with -100."""
+    """Formats Qwen3-ASR audio + transcript pairs and masks ONLY prompt/pad tokens with -100."""
 
     processor: Any
+    _logged_first_batch: bool = False
+
+    def _eos_token(self) -> str:
+        tok = getattr(self.processor, "tokenizer", None)
+        if tok is not None:
+            vocab = getattr(tok, "get_vocab", lambda: {})()
+            if "<|im_end|>" in vocab:
+                return "<|im_end|>"
+            if getattr(tok, "eos_token", None):
+                return str(tok.eos_token)
+        return "<|im_end|>"
+
+    def _build_prompt_and_full(self, target_text: str) -> tuple[str, str]:
+        """Build (prompt_str, full_str) explicitly — never rely on apply_chat_template keeping assistant turns."""
+        if hasattr(self.processor, "apply_chat_template"):
+            prompt_msgs = [
+                {"role": "system", "content": ""},
+                {"role": "user", "content": [{"type": "audio", "audio": ""}]},
+            ]
+            prompt_str = self.processor.apply_chat_template(
+                prompt_msgs, add_generation_prompt=True, tokenize=False
+            )
+            if isinstance(prompt_str, list):
+                prompt_str = prompt_str[0]
+        else:
+            prompt_str = "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n"
+
+        eos = self._eos_token()
+        full_str = f"{prompt_str}{target_text}{eos}"
+        return prompt_str, full_str
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         audios = [f["audio"]["array"] for f in features]
         texts = [format_qwen3_target(f["text"], f.get("source", "ascend")) for f in features]
 
-        prompts = []
-        full_texts = []
+        prompts: list[str] = []
+        full_texts: list[str] = []
         for target_text in texts:
-            if hasattr(self.processor, "apply_chat_template"):
-                prompt_msgs = [
-                    {"role": "system", "content": ""},
-                    {"role": "user", "content": [{"type": "audio"}]},
-                ]
-                full_msgs = [
-                    *prompt_msgs,
-                    {"role": "assistant", "content": target_text},
-                ]
-                prompt_str = self.processor.apply_chat_template(
-                    prompt_msgs, add_generation_prompt=True, tokenize=False
-                )
-                full_str = self.processor.apply_chat_template(
-                    full_msgs, add_generation_prompt=False, tokenize=False
-                )
-            else:
-                prompt_str = "<|audio_pad|>"
-                full_str = f"<|audio_pad|>{target_text}"
-            prompts.append(prompt_str)
-            full_texts.append(full_str)
+            p_str, f_str = self._build_prompt_and_full(target_text)
+            prompts.append(p_str)
+            full_texts.append(f_str)
 
         # Ensure right-padding during training so prompt prefix masking aligns cleanly
         if hasattr(self.processor, "tokenizer"):
@@ -104,6 +117,24 @@ class Qwen3ASRLoRACollator:
                 else:
                     start_pos = 0
                 labels[idx, start_pos : start_pos + prompt_len] = -100
+
+        valid_tokens = int((labels != -100).sum().item())
+        if valid_tokens == 0:
+            raise RuntimeError(
+                f"Qwen3ASRLoRACollator produced 0 supervised label tokens! "
+                f"prompt_str={prompts[0]!r}, full_str={full_texts[0]!r}"
+            )
+
+        if not self._logged_first_batch:
+            self._logged_first_batch = True
+            sample_ids = [int(t) for t in labels[0].tolist() if t != -100]
+            tok = getattr(self.processor, "tokenizer", None)
+            decoded = tok.decode(sample_ids, skip_special_tokens=False) if tok is not None else str(sample_ids)
+            logger.info(
+                "Qwen3ASRLoRACollator sanity check OK: %d supervised tokens in batch; sample[0] target=%r",
+                valid_tokens,
+                decoded[:160],
+            )
 
         batch["labels"] = labels
         return batch

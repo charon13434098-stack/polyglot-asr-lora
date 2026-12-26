@@ -5,7 +5,7 @@ import pytest
 
 from polyglot_asr.data.loaders import extract_duration_without_decoding
 from polyglot_asr.eval import runner
-from polyglot_asr.train.qwen3_asr_lora import format_qwen3_target
+from polyglot_asr.train.qwen3_asr_lora import Qwen3ASRLoRACollator, format_qwen3_target
 
 
 def test_format_qwen3_target_protocol():
@@ -13,6 +13,32 @@ def test_format_qwen3_target_protocol():
     assert format_qwen3_target("テストです", "fleurs_ja") == "language Japanese<asr_text>テストです"
     assert format_qwen3_target("hello world", "fleurs_en") == "language English<asr_text>hello world"
     assert format_qwen3_target("language Chinese<asr_text>已格式化", "ascend") == "language Chinese<asr_text>已格式化"
+
+
+def test_qwen3_collator_keeps_target_tokens_even_when_chat_template_drops_assistant():
+    class FakeTokenizer:
+        pad_token_id = 0
+        eos_token = "<|im_end|>"
+        padding_side = "left"
+
+        def get_vocab(self):
+            return {"<|im_end|>": 99}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return f"decoded({len(ids)})"
+
+    class FakeProcessor:
+        tokenizer = FakeTokenizer()
+
+        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False):
+            # Intentionally mimics Qwen3-ASR's inference-only template that ignores assistant msgs
+            return "<|im_start|>user\n<|audio_pad|><|im_end|>\n<|im_start|>assistant\n"
+
+    collator = Qwen3ASRLoRACollator(processor=FakeProcessor())
+    prompt_str, full_str = collator._build_prompt_and_full("language Chinese<asr_text>测试 Python")
+    assert full_str.startswith(prompt_str)
+    assert full_str.endswith("language Chinese<asr_text>测试 Python<|im_end|>")
+    assert len(full_str) > len(prompt_str)
 
 
 def test_extract_duration_prefers_metadata_without_decoding():
