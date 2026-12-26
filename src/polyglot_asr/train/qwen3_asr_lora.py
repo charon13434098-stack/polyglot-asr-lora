@@ -52,6 +52,10 @@ class Qwen3ASRLoRACollator:
             prompts.append(prompt_str)
             full_texts.append(full_str)
 
+        # Ensure right-padding during training so prompt prefix masking aligns from index 0
+        if hasattr(self.processor, "tokenizer"):
+            self.processor.tokenizer.padding_side = "right"
+
         batch = self.processor(
             text=full_texts,
             audio=audios,
@@ -72,12 +76,18 @@ class Qwen3ASRLoRACollator:
         if pad_id is not None:
             labels[labels == pad_id] = -100
 
-        # Mask out prompt + audio placeholder tokens so loss is computed strictly on transcript tokens
+        # Mask out prompt + audio placeholder tokens safely regardless of left/right padding
+        full_attn = batch.get("attention_mask")
         prompt_attn = prompt_batch.get("attention_mask")
         if prompt_attn is not None:
             for idx in range(labels.shape[0]):
                 prompt_len = int(prompt_attn[idx].sum().item())
-                labels[idx, :prompt_len] = -100
+                if full_attn is not None:
+                    non_pad = (full_attn[idx] == 1).nonzero(as_tuple=False)
+                    start_pos = int(non_pad[0].item()) if len(non_pad) > 0 else 0
+                else:
+                    start_pos = 0
+                labels[idx, start_pos : start_pos + prompt_len] = -100
 
         batch["labels"] = labels
         return batch
@@ -148,21 +158,35 @@ def train_qwen3_asr_lora(
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
     logger.info("Loading Qwen3-ASR model & processor: %s", base_model_id)
-    processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
+    processor = None
+    model = None
     try:
-        from transformers import Qwen3ASRForConditionalGeneration
+        from qwen_asr import Qwen3ASRModel
 
-        model = Qwen3ASRForConditionalGeneration.from_pretrained(
-            base_model_id,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        )
-    except Exception:
-        model = AutoModelForMultimodalLM.from_pretrained(
-            base_model_id,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        )
+        asr = Qwen3ASRModel.from_pretrained(base_model_id, dtype=dtype)
+        model = asr.model
+        processor = asr.processor
+        logger.info("Loaded Qwen3-ASR via official qwen_asr package.")
+    except Exception as exc:
+        logger.info("Falling back to transformers AutoProcessor/AutoModel (%s)", exc)
+        processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
+        try:
+            from transformers import Qwen3ASRForConditionalGeneration
+
+            model = Qwen3ASRForConditionalGeneration.from_pretrained(
+                base_model_id,
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+        except Exception:
+            model = AutoModelForMultimodalLM.from_pretrained(
+                base_model_id,
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+
+    if hasattr(processor, "tokenizer"):
+        processor.tokenizer.padding_side = "right"
 
     if train_cfg.get("gradient_checkpointing", True):
         model.gradient_checkpointing_enable()

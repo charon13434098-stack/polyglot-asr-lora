@@ -53,18 +53,18 @@ def train_whisper_peft(
 
     seed = int(train_cfg.get("seed", 42))
     base_model_id = model_cfg["base_model_id"]
-    dtype = _resolve_dtype(model_cfg.get("dtype", "bfloat16"))
 
     output_dir = Path(train_cfg["output_dir"])
     if smoke_test:
         output_dir = output_dir.parent / f"{output_dir.name}_smoke"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Loading Whisper processor & base model: %s", base_model_id)
+    logger.info("Loading Whisper processor & base model (FP32 master weights + AMP bf16): %s", base_model_id)
     processor = WhisperProcessor.from_pretrained(base_model_id)
+    # Keep FP32 master weights (~3.2 GB) so AMP bf16 updates never underflow in LoRA/DoRA/PiSSA
     model = WhisperForConditionalGeneration.from_pretrained(
         base_model_id,
-        torch_dtype=dtype,
+        torch_dtype=torch.float32,
     )
 
     # Critical for code-switching: do NOT lock decoder to a single language token

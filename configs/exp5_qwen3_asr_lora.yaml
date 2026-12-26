@@ -25,7 +25,8 @@ data:
       optional: true
   eval_dataset: "ascend"
   eval_split: "validation"
-  replay_ratio: 0.15
+  # 20% monolingual replay (weighted toward JA/ZH/EN) to close Qwen3-ASR's 9.0% JA gap while pushing ASCEND < 10%
+  replay_ratio: 0.20
   replay_sources:
     - dataset: "fleurs_zh"
       split: "train"
