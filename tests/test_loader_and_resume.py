@@ -5,6 +5,14 @@ import pytest
 
 from polyglot_asr.data.loaders import extract_duration_without_decoding
 from polyglot_asr.eval import runner
+from polyglot_asr.train.qwen3_asr_lora import format_qwen3_target
+
+
+def test_format_qwen3_target_protocol():
+    assert format_qwen3_target("我喜欢 Python", "ascend") == "language Chinese<asr_text>我喜欢 Python"
+    assert format_qwen3_target("テストです", "fleurs_ja") == "language Japanese<asr_text>テストです"
+    assert format_qwen3_target("hello world", "fleurs_en") == "language English<asr_text>hello world"
+    assert format_qwen3_target("language Chinese<asr_text>已格式化", "ascend") == "language Chinese<asr_text>已格式化"
 
 
 def test_extract_duration_prefers_metadata_without_decoding():

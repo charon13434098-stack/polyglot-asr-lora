@@ -86,6 +86,17 @@ def train_whisper_peft(
         model.config.mask_time_prob = float(model_cfg.get("mask_time_prob", 0.05))
         model.config.mask_feature_prob = float(model_cfg.get("mask_feature_prob", 0.05))
 
+    use_grad_ckpt = bool(train_cfg.get("gradient_checkpointing", True)) or smoke_test
+    if use_grad_ckpt:
+        # Ensure gradients flow into BOTH encoder and decoder LoRA layers when checkpointing is enabled
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        if hasattr(model, "model") and hasattr(model.model, "encoder") and hasattr(model.model.encoder, "conv2"):
+            def _make_encoder_outputs_require_grad(_module, _args, output):
+                output.requires_grad_(True)
+
+            model.model.encoder.conv2.register_forward_hook(_make_encoder_outputs_require_grad)
+
     lora_config = LoraConfig(
         r=int(peft_cfg.get("r", 32)),
         lora_alpha=int(peft_cfg.get("lora_alpha", 64)),
@@ -152,12 +163,19 @@ def train_whisper_peft(
 
     use_bf16 = bool(train_cfg.get("bf16", True)) and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     use_fp16 = (not use_bf16) and torch.cuda.is_available()
+    train_bs = int(train_cfg.get("per_device_train_batch_size", 8))
+    eval_bs = int(train_cfg.get("per_device_eval_batch_size", 8))
+    grad_acc = int(train_cfg.get("gradient_accumulation_steps", 4))
+    if smoke_test:
+        train_bs = min(train_bs, 4)
+        eval_bs = min(eval_bs, 8)
+        grad_acc = 2
 
     training_args = Seq2SeqTrainingArguments(
         output_dir=str(output_dir),
-        per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 16)),
-        per_device_eval_batch_size=int(train_cfg.get("per_device_eval_batch_size", 16)),
-        gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 2)),
+        per_device_train_batch_size=train_bs,
+        per_device_eval_batch_size=eval_bs,
+        gradient_accumulation_steps=grad_acc,
         learning_rate=float(train_cfg.get("learning_rate", 1e-4)),
         warmup_ratio=float(train_cfg.get("warmup_ratio", 0.08)),
         lr_scheduler_type=str(train_cfg.get("lr_scheduler_type", "cosine")),
@@ -166,7 +184,8 @@ def train_whisper_peft(
         max_steps=10 if smoke_test else int(train_cfg.get("max_steps", -1)),
         bf16=use_bf16,
         fp16=use_fp16,
-        gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", False)),
+        gradient_checkpointing=use_grad_ckpt,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if use_grad_ckpt else None,
         eval_strategy="steps",
         eval_steps=5 if smoke_test else int(train_cfg.get("eval_steps", 200)),
         save_strategy="steps",

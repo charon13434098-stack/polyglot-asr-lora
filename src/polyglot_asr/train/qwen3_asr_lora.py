@@ -14,6 +14,25 @@ from polyglot_asr.data.mixer import build_mixed_train_dataset, export_jsonl_mani
 
 logger = logging.getLogger(__name__)
 
+# Map our standardized dataset source names to Qwen3-ASR's native language prefix
+_SOURCE_TO_QWEN_LANG = {
+    "ascend": "Chinese",
+    "switchlingua_zho": "Chinese",
+    "fleurs_zh": "Chinese",
+    "switchlingua_jpn": "Japanese",
+    "fleurs_ja": "Japanese",
+    "fleurs_en": "English",
+}
+
+
+def format_qwen3_target(text: str, source: str = "ascend") -> str:
+    """Format target text using Qwen3-ASR's mandatory `language <Lang><asr_text>...` protocol."""
+    clean = str(text or "").strip()
+    if "<asr_text>" in clean:
+        return clean
+    lang = _SOURCE_TO_QWEN_LANG.get(source, "Chinese")
+    return f"language {lang}<asr_text>{clean}"
+
 
 @dataclass
 class Qwen3ASRLoRACollator:
@@ -22,15 +41,12 @@ class Qwen3ASRLoRACollator:
     processor: Any
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        import torch
-
         audios = [f["audio"]["array"] for f in features]
-        texts = [f["text"] for f in features]
+        texts = [format_qwen3_target(f["text"], f.get("source", "ascend")) for f in features]
 
-        # Build prompt-only prefix and full (prompt + target transcript) strings
         prompts = []
         full_texts = []
-        for text in texts:
+        for target_text in texts:
             if hasattr(self.processor, "apply_chat_template"):
                 prompt_msgs = [
                     {"role": "system", "content": ""},
@@ -38,7 +54,7 @@ class Qwen3ASRLoRACollator:
                 ]
                 full_msgs = [
                     *prompt_msgs,
-                    {"role": "assistant", "content": text},
+                    {"role": "assistant", "content": target_text},
                 ]
                 prompt_str = self.processor.apply_chat_template(
                     prompt_msgs, add_generation_prompt=True, tokenize=False
@@ -48,11 +64,11 @@ class Qwen3ASRLoRACollator:
                 )
             else:
                 prompt_str = "<|audio_pad|>"
-                full_str = f"<|audio_pad|>{text}"
+                full_str = f"<|audio_pad|>{target_text}"
             prompts.append(prompt_str)
             full_texts.append(full_str)
 
-        # Ensure right-padding during training so prompt prefix masking aligns from index 0
+        # Ensure right-padding during training so prompt prefix masking aligns cleanly
         if hasattr(self.processor, "tokenizer"):
             self.processor.tokenizer.padding_side = "right"
 
@@ -72,7 +88,7 @@ class Qwen3ASRLoRACollator:
         )
 
         labels = batch["input_ids"].clone()
-        pad_id = self.processor.tokenizer.pad_token_id
+        pad_id = getattr(getattr(self.processor, "tokenizer", None), "pad_token_id", None)
         if pad_id is not None:
             labels[labels == pad_id] = -100
 
@@ -91,6 +107,56 @@ class Qwen3ASRLoRACollator:
 
         batch["labels"] = labels
         return batch
+
+
+def _load_qwen3_model_and_processor(base_model_id: str, dtype):
+    """Load Qwen3-ASR via official qwen_asr package first, with safe lazy transformers fallback."""
+    # Path 1: Official qwen_asr package (verified working in Stage 1 on Colab)
+    try:
+        from qwen_asr import Qwen3ASRModel
+
+        asr = Qwen3ASRModel.from_pretrained(base_model_id, dtype=dtype)
+        logger.info("Loaded Qwen3-ASR via qwen_asr.Qwen3ASRModel")
+        return asr.model, asr.processor
+    except Exception as exc:
+        logger.info("qwen_asr.Qwen3ASRModel unavailable (%s); trying transformers_backend.", exc)
+
+    # Path 2: qwen_asr transformers_backend classes directly
+    try:
+        from qwen_asr.core.transformers_backend import (
+            Qwen3ASRForConditionalGeneration,
+            Qwen3ASRProcessor,
+        )
+
+        processor = Qwen3ASRProcessor.from_pretrained(base_model_id)
+        model = Qwen3ASRForConditionalGeneration.from_pretrained(base_model_id, torch_dtype=dtype)
+        logger.info("Loaded Qwen3-ASR via qwen_asr.core.transformers_backend")
+        return model, processor
+    except Exception as exc:
+        logger.info("qwen_asr.core.transformers_backend unavailable (%s); trying transformers fallback.", exc)
+
+    # Path 3: Lazy fallback compatible with transformers 4.57+ (no unconditional AutoModelForMultimodalLM)
+    import transformers
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
+    for cls_name in (
+        "Qwen3ASRForConditionalGeneration",
+        "AutoModelForMultimodalLM",
+        "AutoModelForImageTextToText",
+        "AutoModel",
+    ):
+        cls = getattr(transformers, cls_name, None)
+        if cls is not None:
+            try:
+                model = cls.from_pretrained(base_model_id, torch_dtype=dtype, trust_remote_code=True)
+                logger.info("Loaded Qwen3-ASR via transformers.%s", cls_name)
+                return model, processor
+            except Exception:
+                continue
+    raise RuntimeError(
+        f"Could not load {base_model_id}. Install official package with: pip install qwen-asr"
+    )
 
 
 def prepare_qwen3_manifests(
@@ -139,7 +205,7 @@ def train_qwen3_asr_lora(
 
     import torch
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForMultimodalLM, AutoProcessor, Trainer, TrainingArguments
+    from transformers import Trainer, TrainingArguments
 
     ds_cfg = datasets_cfg or resolve_datasets_config()
     model_cfg = cfg["model"]
@@ -157,39 +223,25 @@ def train_qwen3_asr_lora(
     use_bf16 = bool(train_cfg.get("bf16", True)) and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-    logger.info("Loading Qwen3-ASR model & processor: %s", base_model_id)
-    processor = None
-    model = None
-    try:
-        from qwen_asr import Qwen3ASRModel
-
-        asr = Qwen3ASRModel.from_pretrained(base_model_id, dtype=dtype)
-        model = asr.model
-        processor = asr.processor
-        logger.info("Loaded Qwen3-ASR via official qwen_asr package.")
-    except Exception as exc:
-        logger.info("Falling back to transformers AutoProcessor/AutoModel (%s)", exc)
-        processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
-        try:
-            from transformers import Qwen3ASRForConditionalGeneration
-
-            model = Qwen3ASRForConditionalGeneration.from_pretrained(
-                base_model_id,
-                torch_dtype=dtype,
-                trust_remote_code=True,
-            )
-        except Exception:
-            model = AutoModelForMultimodalLM.from_pretrained(
-                base_model_id,
-                torch_dtype=dtype,
-                trust_remote_code=True,
-            )
-
+    model, processor = _load_qwen3_model_and_processor(base_model_id, dtype=dtype)
     if hasattr(processor, "tokenizer"):
         processor.tokenizer.padding_side = "right"
 
-    if train_cfg.get("gradient_checkpointing", True):
-        model.gradient_checkpointing_enable()
+    # Qwen3ASRForConditionalGeneration wraps the causal audio-LLM inside `.thinker`
+    peft_target_name = "thinker" if hasattr(model, "thinker") else "root"
+    train_module = model.thinker if hasattr(model, "thinker") else model
+
+    use_grad_ckpt = bool(train_cfg.get("gradient_checkpointing", True)) or smoke_test
+    if use_grad_ckpt:
+        if hasattr(train_module, "gradient_checkpointing_enable"):
+            train_module.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        if hasattr(train_module, "enable_input_require_grads"):
+            train_module.enable_input_require_grads()
+
+    if hasattr(train_module, "config"):
+        train_module.config.use_cache = False
 
     lora_config = LoraConfig(
         r=int(peft_cfg.get("r", 32)),
@@ -204,8 +256,8 @@ def train_qwen3_asr_lora(
         bias="none",
         use_dora=bool(peft_cfg.get("use_dora", False)),
     )
-    model = get_peft_model(model, lora_config)
-    model.print_trainable_parameters()
+    train_module = get_peft_model(train_module, lora_config)
+    train_module.print_trainable_parameters()
 
     train_ds = build_mixed_train_dataset(
         data_cfg,
@@ -221,11 +273,19 @@ def train_qwen3_asr_lora(
         datasets_cfg=ds_cfg,
     )
 
+    train_bs = int(train_cfg.get("per_device_train_batch_size", 4))
+    eval_bs = int(train_cfg.get("per_device_eval_batch_size", 4))
+    grad_acc = int(train_cfg.get("gradient_accumulation_steps", 8))
+    if smoke_test:
+        train_bs = min(train_bs, 2)
+        eval_bs = min(eval_bs, 4)
+        grad_acc = 2
+
     training_args = TrainingArguments(
         output_dir=str(output_dir),
-        per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 8)),
-        per_device_eval_batch_size=int(train_cfg.get("per_device_eval_batch_size", 8)),
-        gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 4)),
+        per_device_train_batch_size=train_bs,
+        per_device_eval_batch_size=eval_bs,
+        gradient_accumulation_steps=grad_acc,
         learning_rate=float(train_cfg.get("learning_rate", 1e-4)),
         warmup_ratio=float(train_cfg.get("warmup_ratio", 0.05)),
         lr_scheduler_type=str(train_cfg.get("lr_scheduler_type", "cosine")),
@@ -233,8 +293,9 @@ def train_qwen3_asr_lora(
         num_train_epochs=1 if smoke_test else float(train_cfg.get("num_train_epochs", 3)),
         max_steps=10 if smoke_test else int(train_cfg.get("max_steps", -1)),
         bf16=use_bf16,
-        fp16=not use_bf16 and torch.cuda.is_available(),
-        gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
+        fp16=(not use_bf16) and torch.cuda.is_available(),
+        gradient_checkpointing=use_grad_ckpt,
+        gradient_checkpointing_kwargs={"use_reentrant": False} if use_grad_ckpt else None,
         eval_strategy="steps",
         eval_steps=5 if smoke_test else int(train_cfg.get("eval_steps", 200)),
         save_strategy="steps",
@@ -247,7 +308,7 @@ def train_qwen3_asr_lora(
     )
 
     trainer = Trainer(
-        model=model,
+        model=train_module,
         args=training_args,
         train_dataset=train_ds,
         eval_dataset=eval_ds,
@@ -256,12 +317,14 @@ def train_qwen3_asr_lora(
 
     train_result = trainer.train(resume_from_checkpoint=resume_from_checkpoint)
     adapter_dir = output_dir / "best_adapter"
-    model.save_pretrained(adapter_dir)
-    processor.save_pretrained(adapter_dir)
+    train_module.save_pretrained(adapter_dir)
+    if hasattr(processor, "save_pretrained"):
+        processor.save_pretrained(adapter_dir)
 
     meta = {
         "experiment_name": cfg.get("experiment_name"),
         "smoke_test": smoke_test,
+        "peft_target": peft_target_name,
         "train_runtime_sec": round(train_result.metrics.get("train_runtime", 0.0), 2),
         "train_loss": train_result.metrics.get("train_loss"),
         "adapter_dir": str(adapter_dir),
@@ -270,5 +333,5 @@ def train_qwen3_asr_lora(
         json.dumps(meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    logger.info("Saved Qwen3-ASR LoRA adapter to %s", adapter_dir)
+    logger.info("Saved Qwen3-ASR LoRA adapter (%s) to %s", peft_target_name, adapter_dir)
     return adapter_dir

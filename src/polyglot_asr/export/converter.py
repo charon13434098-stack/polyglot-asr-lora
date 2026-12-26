@@ -23,7 +23,6 @@ def merge_peft_adapter(
     """Merge a LoRA/DoRA/PiSSA adapter into base weights and save a standalone HF checkpoint."""
     import torch
     from peft import PeftModel
-    from transformers import AutoModelForMultimodalLM, AutoProcessor, WhisperForConditionalGeneration, WhisperProcessor
 
     torch_dtype = torch.bfloat16 if dtype in {"bf16", "bfloat16"} else torch.float16
     out_path = Path(merged_dir)
@@ -31,27 +30,32 @@ def merge_peft_adapter(
 
     logger.info("Merging adapter %s into %s (%s)", adapter_dir, base_model_id, model_type)
     if model_type == "whisper":
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
         processor = WhisperProcessor.from_pretrained(base_model_id)
         base_model = WhisperForConditionalGeneration.from_pretrained(
             base_model_id,
             torch_dtype=torch_dtype,
             low_cpu_mem_usage=True,
         )
+        merged = PeftModel.from_pretrained(base_model, str(adapter_dir)).merge_and_unload()
     elif model_type == "qwen3_asr":
-        processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
-        base_model = AutoModelForMultimodalLM.from_pretrained(
-            base_model_id,
-            torch_dtype=torch_dtype,
-            low_cpu_mem_usage=True,
-            trust_remote_code=True,
-        )
+        from polyglot_asr.train.qwen3_asr_lora import _load_qwen3_model_and_processor
+
+        base_model, processor = _load_qwen3_model_and_processor(base_model_id, dtype=torch_dtype)
+        if hasattr(base_model, "thinker"):
+            base_model.thinker = PeftModel.from_pretrained(
+                base_model.thinker, str(adapter_dir)
+            ).merge_and_unload()
+            merged = base_model
+        else:
+            merged = PeftModel.from_pretrained(base_model, str(adapter_dir)).merge_and_unload()
     else:
         raise ValueError(f"Unsupported model_type: {model_type!r}")
 
-    peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
-    merged = peft_model.merge_and_unload()
     merged.save_pretrained(out_path, safe_serialization=True)
-    processor.save_pretrained(out_path)
+    if hasattr(processor, "save_pretrained"):
+        processor.save_pretrained(out_path)
     logger.info("Merged Hugging Face model saved to %s", out_path)
     return out_path
 

@@ -188,24 +188,39 @@ class _Qwen3ASRBackend:
             if adapter_path:
                 from peft import PeftModel
 
-                asr.model = PeftModel.from_pretrained(asr.model, adapter_path).merge_and_unload()
+                if hasattr(asr.model, "thinker"):
+                    asr.model.thinker = PeftModel.from_pretrained(
+                        asr.model.thinker, adapter_path
+                    ).merge_and_unload()
+                else:
+                    asr.model = PeftModel.from_pretrained(asr.model, adapter_path).merge_and_unload()
             self.asr = asr
             return
         except ImportError:
             logger.info("qwen_asr not installed; using transformers AutoProcessor/AutoModel fallback.")
 
+        import transformers
         from peft import PeftModel
-        from transformers import AutoModelForMultimodalLM, AutoProcessor
+        from transformers import AutoProcessor
 
         self._mode = "transformers"
         self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
-        model = AutoModelForMultimodalLM.from_pretrained(
-            model_id,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        )
+        model = None
+        for cls_name in ("Qwen3ASRForConditionalGeneration", "AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModel"):
+            cls = getattr(transformers, cls_name, None)
+            if cls is not None:
+                try:
+                    model = cls.from_pretrained(model_id, torch_dtype=dtype, trust_remote_code=True)
+                    break
+                except Exception:
+                    continue
+        if model is None:
+            raise RuntimeError(f"Could not load {model_id}. Install qwen-asr.")
         if adapter_path:
-            model = PeftModel.from_pretrained(model, adapter_path).merge_and_unload()
+            if hasattr(model, "thinker"):
+                model.thinker = PeftModel.from_pretrained(model.thinker, adapter_path).merge_and_unload()
+            else:
+                model = PeftModel.from_pretrained(model, adapter_path).merge_and_unload()
         model.to(self.device)
         model.eval()
         self.model = model

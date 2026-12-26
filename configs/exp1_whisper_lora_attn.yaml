@@ -36,15 +36,15 @@ data:
 training:
   output_dir: "outputs/exp1_whisper_lora_attn"
   num_train_epochs: 3
-  per_device_train_batch_size: 16
+  per_device_train_batch_size: 8
   per_device_eval_batch_size: 16
-  gradient_accumulation_steps: 2
+  gradient_accumulation_steps: 4
   learning_rate: 1.0e-4
   warmup_ratio: 0.08
   lr_scheduler_type: "cosine"
   weight_decay: 0.01
   bf16: true
-  gradient_checkpointing: false
+  gradient_checkpointing: true
   eval_steps: 200
   save_steps: 200
   logging_steps: 25
