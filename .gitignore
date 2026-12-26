@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data, Audio & Model Artifacts (root-level only, do not ignore src/.../data/)
+/data/
+/outputs/
+/checkpoints/
+/runs/
+/exports/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.gguf
+
+# Logs & Secrets
+*.log
+wandb/
+.env
+.env.*
+hf_token.txt
+
+# OS & Editors
+.DS_Store
+.ipynb_checkpoints/
+.vscode/
+.idea/

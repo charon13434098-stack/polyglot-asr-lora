@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polyglot-asr-lora"
+version = "0.1.0"
+description = "Code-switching multilingual ASR (ZH/JP/EN) optimization with LoRA/DoRA/PiSSA, anti-forgetting replay, and edge deployment (faster-whisper & MLX)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "jiwer>=3.0.4",
+    "numpy>=1.24",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.3.0",
+    "transformers>=4.49.0",
+    "peft>=0.14.0",
+    "accelerate>=1.2.0",
+    "datasets>=3.2.0,<4.0.0",
+    "soundfile>=0.12.1",
+    "librosa>=0.10.2",
+    "evaluate>=0.4.3",
+    "opencc-python-reimplemented>=0.1.7",
+]
+export = [
+    "ctranslate2>=4.5.0",
+    "faster-whisper>=1.1.0",
+]
+mlx = [
+    "mlx-whisper>=0.4.0",
+]
+qwen = [
+    "qwen-asr>=0.0.1",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+polyglot-asr = "polyglot_asr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

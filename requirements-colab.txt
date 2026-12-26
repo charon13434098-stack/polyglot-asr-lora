@@ -1,0 +1,17 @@
+# Colab training & evaluation dependencies
+# Pin datasets<4.0.0 so script-based HF datasets (e.g., google/fleurs) load reliably
+# alongside parquet-native datasets (CAiRE/ASCEND, SwitchLingua).
+transformers>=4.49.0
+peft>=0.14.0
+accelerate>=1.2.0
+datasets>=3.2.0,<4.0.0
+evaluate>=0.4.3
+jiwer>=3.0.4
+soundfile>=0.12.1
+librosa>=0.10.2
+pyyaml>=6.0
+tqdm>=4.66.0
+opencc-python-reimplemented>=0.1.7
+ctranslate2>=4.5.0
+faster-whisper>=1.1.0
+matplotlib>=3.9.0

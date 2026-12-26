@@ -1,0 +1,124 @@
+"""Dataset replay mixing and JSONL audio manifest export (for Qwen3-ASR & reproducibility)."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from polyglot_asr.data.loaders import load_asr_split
+
+logger = logging.getLogger(__name__)
+
+
+def compute_replay_sample_counts(
+    primary_count: int,
+    replay_ratio: float,
+    num_replay_sources: int,
+) -> list[int]:
+    """Compute per-source replay sample counts to achieve the target overall replay fraction."""
+    if primary_count <= 0 or replay_ratio <= 0.0 or num_replay_sources <= 0:
+        return [0] * max(num_replay_sources, 0)
+    if not (0.0 <= replay_ratio < 1.0):
+        raise ValueError(f"replay_ratio must be in [0, 1), got {replay_ratio}")
+
+    # total_replay / (primary_count + total_replay) = replay_ratio
+    total_replay = int(round(primary_count * replay_ratio / (1.0 - replay_ratio)))
+    base = total_replay // num_replay_sources
+    rem = total_replay % num_replay_sources
+    return [base + (1 if idx < rem else 0) for idx in range(num_replay_sources)]
+
+
+def build_mixed_train_dataset(
+    data_cfg: dict[str, Any],
+    seed: int = 42,
+    smoke_test_samples: int | None = None,
+    datasets_cfg: dict[str, Any] | None = None,
+):
+    """Build combined code-switching + monolingual replay training dataset."""
+    from datasets import concatenate_datasets
+
+    primary_parts = []
+    for src in data_cfg.get("train_sources", []):
+        ds = load_asr_split(
+            dataset_name=src["dataset"],
+            split=src.get("split", "train"),
+            max_samples=smoke_test_samples or src.get("max_samples"),
+            seed=seed,
+            optional=bool(src.get("optional", False)),
+            datasets_cfg=datasets_cfg,
+        )
+        if ds is not None and len(ds) > 0:
+            logger.info("Loaded primary train source '%s': %d samples", src["dataset"], len(ds))
+            primary_parts.append(ds)
+
+    if not primary_parts:
+        raise RuntimeError("No primary training datasets could be loaded.")
+
+    combined_primary = (
+        concatenate_datasets(primary_parts) if len(primary_parts) > 1 else primary_parts[0]
+    )
+
+    replay_ratio = float(data_cfg.get("replay_ratio", 0.0))
+    replay_specs = data_cfg.get("replay_sources", [])
+    if replay_ratio <= 0.0 or not replay_specs:
+        return combined_primary.shuffle(seed=seed)
+
+    counts = compute_replay_sample_counts(len(combined_primary), replay_ratio, len(replay_specs))
+    replay_parts = []
+    for spec, target_n in zip(replay_specs, counts):
+        if target_n <= 0:
+            continue
+        ds = load_asr_split(
+            dataset_name=spec["dataset"],
+            split=spec.get("split", "train"),
+            max_samples=target_n,
+            seed=seed,
+            optional=bool(spec.get("optional", True)),
+            datasets_cfg=datasets_cfg,
+        )
+        if ds is not None and len(ds) > 0:
+            logger.info(
+                "Loaded replay source '%s': %d samples (target %d)",
+                spec["dataset"],
+                len(ds),
+                target_n,
+            )
+            replay_parts.append(ds)
+
+    all_parts = [combined_primary, *replay_parts]
+    mixed = concatenate_datasets(all_parts) if len(all_parts) > 1 else combined_primary
+    return mixed.shuffle(seed=seed)
+
+
+def export_jsonl_manifest(
+    dataset,
+    output_dir: str | Path,
+    split_name: str = "train",
+    sampling_rate: int = 16000,
+) -> Path:
+    """Materialize HF audio dataset into WAV files + JSONL manifest for Qwen3-ASR SFT/LoRA."""
+    import soundfile as sf
+
+    out_root = Path(output_dir)
+    audio_dir = out_root / "wav" / split_name
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_root / f"{split_name}.jsonl"
+
+    with manifest_path.open("w", encoding="utf-8") as f:
+        for idx, ex in enumerate(dataset):
+            wav_path = audio_dir / f"{split_name}_{idx:06d}.wav"
+            arr = ex["audio"]["array"]
+            sr = ex["audio"].get("sampling_rate", sampling_rate)
+            sf.write(wav_path, arr, sr)
+            record = {
+                "audio": str(wav_path.resolve()),
+                "text": ex["text"],
+                "duration": round(float(ex.get("duration", 0.0)), 3),
+                "source": ex.get("source", "unknown"),
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    logger.info("Exported %d samples to manifest %s", len(dataset), manifest_path)
+    return manifest_path

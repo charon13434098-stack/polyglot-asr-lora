@@ -1,0 +1,61 @@
+experiment_name: "exp2_whisper_lora_all"
+description: "Whisper-large-v3-turbo all-linear LoRA (LoRA Without Regret) + 15% monolingual replay"
+
+model:
+  base_model_id: "openai/whisper-large-v3-turbo"
+  dtype: "bfloat16"
+  freeze_feature_encoder: true
+  apply_spec_augment: true
+  mask_time_prob: 0.05
+  mask_feature_prob: 0.05
+
+peft:
+  method: "lora"
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  # All-linear projection layers in both encoder & decoder (LoRA Without Regret)
+  target_modules: ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
+  use_dora: false
+  init_lora_weights: true
+
+data:
+  train_sources:
+    - dataset: "ascend"
+      split: "train"
+      weight: 1.0
+    - dataset: "switchlingua_jpn"
+      split: "train"
+      weight: 1.0
+      optional: true
+  eval_dataset: "ascend"
+  eval_split: "validation"
+  # 15% monolingual replay across ZH/JA/EN to prevent catastrophic forgetting
+  replay_ratio: 0.15
+  replay_sources:
+    - dataset: "fleurs_zh"
+      split: "train"
+    - dataset: "fleurs_ja"
+      split: "train"
+    - dataset: "fleurs_en"
+      split: "train"
+  max_label_length: 256
+
+training:
+  output_dir: "outputs/exp2_whisper_lora_all"
+  num_train_epochs: 3
+  per_device_train_batch_size: 16
+  per_device_eval_batch_size: 16
+  gradient_accumulation_steps: 2
+  learning_rate: 1.0e-4
+  warmup_ratio: 0.08
+  lr_scheduler_type: "cosine"
+  weight_decay: 0.01
+  bf16: true
+  gradient_checkpointing: false
+  eval_steps: 200
+  save_steps: 200
+  logging_steps: 25
+  save_total_limit: 2
+  seed: 42
+  dataloader_num_workers: 4

@@ -1,0 +1,48 @@
+experiment_name: "exp0_baseline"
+description: "Zero-shot baseline evaluation for Whisper-large-v3-turbo and Qwen3-ASR-0.6B"
+
+models:
+  - name: "whisper-large-v3-turbo-zero-shot"
+    backend: "whisper_hf"
+    model_id: "openai/whisper-large-v3-turbo"
+    dtype: "bfloat16"
+    batch_size: 16
+    language: null  # Auto-detect (critical for code-switching; never force single language)
+
+  - name: "qwen3-asr-0.6b-zero-shot"
+    backend: "qwen3_asr"
+    model_id: "Qwen/Qwen3-ASR-0.6B"
+    dtype: "bfloat16"
+    batch_size: 8
+
+eval_suites:
+  - name: "ascend_test"
+    dataset: "ascend"
+    split: "test"
+    metric: "mer"
+  - name: "switchlingua_jpn_test"
+    dataset: "switchlingua_jpn"
+    split: "test"
+    metric: "mer"
+    optional: true  # Gracefully skipped if gated HF access not enabled
+  - name: "fleurs_zh_test"
+    dataset: "fleurs_zh"
+    split: "test"
+    metric: "cer"
+    max_samples: 350
+  - name: "fleurs_ja_test"
+    dataset: "fleurs_ja"
+    split: "test"
+    metric: "cer"
+    max_samples: 350
+  - name: "fleurs_en_test"
+    dataset: "fleurs_en"
+    split: "test"
+    metric: "wer"
+    max_samples: 350
+
+output_dir: "outputs/exp0_baseline"
+normalizer:
+  convert_t2s: true
+  lowercase: true
+  strip_punctuation: true

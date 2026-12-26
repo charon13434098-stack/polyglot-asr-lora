@@ -1,0 +1,250 @@
+"""Qwen3-ASR-0.6B LoRA trainer for cross-architecture comparison against Whisper-large-v3-turbo."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from polyglot_asr.config import resolve_datasets_config
+from polyglot_asr.data.loaders import load_asr_split
+from polyglot_asr.data.mixer import build_mixed_train_dataset, export_jsonl_manifest
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Qwen3ASRLoRACollator:
+    """Formats Qwen3-ASR audio + transcript pairs and masks prompt tokens with -100."""
+
+    processor: Any
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        import torch
+
+        audios = [f["audio"]["array"] for f in features]
+        texts = [f["text"] for f in features]
+
+        # Build prompt-only prefix and full (prompt + target transcript) strings
+        prompts = []
+        full_texts = []
+        for text in texts:
+            if hasattr(self.processor, "apply_chat_template"):
+                prompt_msgs = [
+                    {"role": "system", "content": ""},
+                    {"role": "user", "content": [{"type": "audio"}]},
+                ]
+                full_msgs = [
+                    *prompt_msgs,
+                    {"role": "assistant", "content": text},
+                ]
+                prompt_str = self.processor.apply_chat_template(
+                    prompt_msgs, add_generation_prompt=True, tokenize=False
+                )
+                full_str = self.processor.apply_chat_template(
+                    full_msgs, add_generation_prompt=False, tokenize=False
+                )
+            else:
+                prompt_str = "<|audio_pad|>"
+                full_str = f"<|audio_pad|>{text}"
+            prompts.append(prompt_str)
+            full_texts.append(full_str)
+
+        batch = self.processor(
+            text=full_texts,
+            audio=audios,
+            sampling_rate=16000,
+            return_tensors="pt",
+            padding=True,
+        )
+        prompt_batch = self.processor(
+            text=prompts,
+            audio=audios,
+            sampling_rate=16000,
+            return_tensors="pt",
+            padding=True,
+        )
+
+        labels = batch["input_ids"].clone()
+        pad_id = self.processor.tokenizer.pad_token_id
+        if pad_id is not None:
+            labels[labels == pad_id] = -100
+
+        # Mask out prompt + audio placeholder tokens so loss is computed strictly on transcript tokens
+        prompt_attn = prompt_batch.get("attention_mask")
+        if prompt_attn is not None:
+            for idx in range(labels.shape[0]):
+                prompt_len = int(prompt_attn[idx].sum().item())
+                labels[idx, :prompt_len] = -100
+
+        batch["labels"] = labels
+        return batch
+
+
+def prepare_qwen3_manifests(
+    cfg: dict[str, Any],
+    smoke_test: bool = False,
+    datasets_cfg: dict[str, Any] | None = None,
+) -> tuple[Path, Path]:
+    """Export identical CS + replay datasets as JSONL manifests compatible with QwenLM/Qwen3-ASR."""
+    ds_cfg = datasets_cfg or resolve_datasets_config()
+    data_cfg = cfg["data"]
+    seed = int(cfg["training"].get("seed", 42))
+    manifest_dir = Path(data_cfg.get("manifest_dir", "data/qwen3_manifests"))
+    if smoke_test:
+        manifest_dir = manifest_dir.parent / f"{manifest_dir.name}_smoke"
+
+    train_ds = build_mixed_train_dataset(
+        data_cfg,
+        seed=seed,
+        smoke_test_samples=64 if smoke_test else None,
+        datasets_cfg=ds_cfg,
+    )
+    eval_ds = load_asr_split(
+        dataset_name=data_cfg.get("eval_dataset", "ascend"),
+        split=data_cfg.get("eval_split", "validation"),
+        max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
+        seed=seed,
+        datasets_cfg=ds_cfg,
+    )
+
+    train_manifest = export_jsonl_manifest(train_ds, manifest_dir, split_name="train")
+    eval_manifest = export_jsonl_manifest(eval_ds, manifest_dir, split_name="val")
+    return train_manifest, eval_manifest
+
+
+def train_qwen3_asr_lora(
+    cfg: dict[str, Any],
+    smoke_test: bool = False,
+    resume_from_checkpoint: str | None = None,
+    export_manifests_only: bool = False,
+    datasets_cfg: dict[str, Any] | None = None,
+) -> Path:
+    """Fine-tune Qwen3-ASR-0.6B with PEFT LoRA on the identical code-switching + replay mix."""
+    if export_manifests_only:
+        train_m, _ = prepare_qwen3_manifests(cfg, smoke_test=smoke_test, datasets_cfg=datasets_cfg)
+        return train_m
+
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForMultimodalLM, AutoProcessor, Trainer, TrainingArguments
+
+    ds_cfg = datasets_cfg or resolve_datasets_config()
+    model_cfg = cfg["model"]
+    peft_cfg = cfg["peft"]
+    data_cfg = cfg["data"]
+    train_cfg = dict(cfg["training"])
+
+    seed = int(train_cfg.get("seed", 42))
+    base_model_id = model_cfg["base_model_id"]
+    output_dir = Path(train_cfg["output_dir"])
+    if smoke_test:
+        output_dir = output_dir.parent / f"{output_dir.name}_smoke"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    use_bf16 = bool(train_cfg.get("bf16", True)) and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+    logger.info("Loading Qwen3-ASR model & processor: %s", base_model_id)
+    processor = AutoProcessor.from_pretrained(base_model_id, trust_remote_code=True)
+    try:
+        from transformers import Qwen3ASRForConditionalGeneration
+
+        model = Qwen3ASRForConditionalGeneration.from_pretrained(
+            base_model_id,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+        )
+    except Exception:
+        model = AutoModelForMultimodalLM.from_pretrained(
+            base_model_id,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+        )
+
+    if train_cfg.get("gradient_checkpointing", True):
+        model.gradient_checkpointing_enable()
+
+    lora_config = LoraConfig(
+        r=int(peft_cfg.get("r", 32)),
+        lora_alpha=int(peft_cfg.get("lora_alpha", 64)),
+        lora_dropout=float(peft_cfg.get("lora_dropout", 0.05)),
+        target_modules=list(
+            peft_cfg.get(
+                "target_modules",
+                ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            )
+        ),
+        bias="none",
+        use_dora=bool(peft_cfg.get("use_dora", False)),
+    )
+    model = get_peft_model(model, lora_config)
+    model.print_trainable_parameters()
+
+    train_ds = build_mixed_train_dataset(
+        data_cfg,
+        seed=seed,
+        smoke_test_samples=64 if smoke_test else None,
+        datasets_cfg=ds_cfg,
+    )
+    eval_ds = load_asr_split(
+        dataset_name=data_cfg.get("eval_dataset", "ascend"),
+        split=data_cfg.get("eval_split", "validation"),
+        max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
+        seed=seed,
+        datasets_cfg=ds_cfg,
+    )
+
+    training_args = TrainingArguments(
+        output_dir=str(output_dir),
+        per_device_train_batch_size=int(train_cfg.get("per_device_train_batch_size", 8)),
+        per_device_eval_batch_size=int(train_cfg.get("per_device_eval_batch_size", 8)),
+        gradient_accumulation_steps=int(train_cfg.get("gradient_accumulation_steps", 4)),
+        learning_rate=float(train_cfg.get("learning_rate", 1e-4)),
+        warmup_ratio=float(train_cfg.get("warmup_ratio", 0.05)),
+        lr_scheduler_type=str(train_cfg.get("lr_scheduler_type", "cosine")),
+        weight_decay=float(train_cfg.get("weight_decay", 0.01)),
+        num_train_epochs=1 if smoke_test else float(train_cfg.get("num_train_epochs", 3)),
+        max_steps=10 if smoke_test else int(train_cfg.get("max_steps", -1)),
+        bf16=use_bf16,
+        fp16=not use_bf16 and torch.cuda.is_available(),
+        gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
+        eval_strategy="steps",
+        eval_steps=5 if smoke_test else int(train_cfg.get("eval_steps", 200)),
+        save_strategy="steps",
+        save_steps=5 if smoke_test else int(train_cfg.get("save_steps", 200)),
+        logging_steps=2 if smoke_test else int(train_cfg.get("logging_steps", 25)),
+        save_total_limit=int(train_cfg.get("save_total_limit", 2)),
+        remove_unused_columns=False,
+        report_to=train_cfg.get("report_to", "tensorboard"),
+        seed=seed,
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        data_collator=Qwen3ASRLoRACollator(processor=processor),
+    )
+
+    train_result = trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+    adapter_dir = output_dir / "best_adapter"
+    model.save_pretrained(adapter_dir)
+    processor.save_pretrained(adapter_dir)
+
+    meta = {
+        "experiment_name": cfg.get("experiment_name"),
+        "smoke_test": smoke_test,
+        "train_runtime_sec": round(train_result.metrics.get("train_runtime", 0.0), 2),
+        "train_loss": train_result.metrics.get("train_loss"),
+        "adapter_dir": str(adapter_dir),
+    }
+    (output_dir / "train_summary.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    logger.info("Saved Qwen3-ASR LoRA adapter to %s", adapter_dir)
+    return adapter_dir

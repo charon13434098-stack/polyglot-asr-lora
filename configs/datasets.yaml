@@ -1,0 +1,83 @@
+# Unified dataset specifications for polyglot-asr-lora
+# All audio is standardized to 16 kHz mono float32 at load time.
+
+sampling_rate: 16000
+min_duration_sec: 0.5
+max_duration_sec: 30.0
+
+datasets:
+  ascend:
+    hf_id: "CAiRE/ASCEND"
+    description: "Spontaneous Chinese-English code-switching dialogue (Hong Kong, ~10.6h)"
+    role: "code_switching_zh_en"
+    text_column: "transcription"
+    audio_column: "audio"
+    splits:
+      train: "train"
+      validation: "validation"
+      test: "test"
+    gated: false
+
+  switchlingua_jpn:
+    hf_id: "Shelton1013/SwitchLingua_audio"
+    description: "Japanese-English code-switching audio subset from SwitchLingua (NeurIPS)"
+    role: "code_switching_ja_en"
+    language_filter: ["jpn", "japanese", "ja", "ja-en", "jpn-eng"]
+    text_column_candidates: ["transcription", "sentence", "text", "transcript"]
+    audio_column: "audio"
+    max_train_samples: 4000
+    max_eval_samples: 500
+    gated: true
+
+  switchlingua_zho:
+    hf_id: "Shelton1013/SwitchLingua_audio"
+    description: "Chinese-English code-switching audio subset from SwitchLingua (NeurIPS)"
+    role: "code_switching_zh_en"
+    language_filter: ["zho", "chinese", "mandarin", "zh", "zh-en", "zho-eng"]
+    text_column_candidates: ["transcription", "sentence", "text", "transcript"]
+    audio_column: "audio"
+    max_train_samples: 4000
+    max_eval_samples: 500
+    gated: true
+
+  fleurs_zh:
+    hf_id: "google/fleurs"
+    config: "cmn_hans_cn"
+    description: "FLEURS Mandarin Chinese monolingual regression & replay set"
+    role: "monolingual_zh"
+    text_column: "transcription"
+    audio_column: "audio"
+    splits:
+      train: "train"
+      validation: "validation"
+      test: "test"
+    max_eval_samples: 350
+    gated: false
+
+  fleurs_ja:
+    hf_id: "google/fleurs"
+    config: "ja_jp"
+    description: "FLEURS Japanese monolingual regression & replay set"
+    role: "monolingual_ja"
+    text_column: "transcription"
+    audio_column: "audio"
+    splits:
+      train: "train"
+      validation: "validation"
+      test: "test"
+    max_eval_samples: 350
+    gated: false
+
+  fleurs_en:
+    hf_id: "google/fleurs"
+    config: "en_us"
+    description: "FLEURS English monolingual regression & replay set"
+    role: "monolingual_en"
+    text_column: "transcription"
+    audio_column: "audio"
+    splits:
+      train: "train"
+      validation: "validation"
+      test: "test"
+    max_eval_samples: 350
+    gated: false

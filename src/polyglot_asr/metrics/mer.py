@@ -1,0 +1,374 @@
+"""Mixed Error Rate (MER), CJK/Latin script breakdown, and Paired Bootstrap significance testing."""
+
+from __future__ import annotations
+
+import random
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import jiwer
+
+from polyglot_asr.metrics.hallucination import detect_hallucination
+from polyglot_asr.metrics.normalizer import TextNormalizer
+
+# Match either:
+# 1) A single CJK Han / Hiragana / Katakana / prolonged sound mark character
+# 2) A contiguous Latin/numeric word (optionally with internal apostrophe like don't)
+_CJK_CHAR_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]$")
+_LATIN_WORD_RE = re.compile(r"^[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*$")
+_MIXED_TOKEN_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]"
+    r"|[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*"
+)
+
+
+def tokenize_mixed(text: str, normalizer: TextNormalizer | None = None) -> list[str]:
+    """Tokenize CJK characters individually and Latin/English segments by word."""
+    cleaned = normalizer(text) if normalizer is not None else text
+    return _MIXED_TOKEN_RE.findall(cleaned)
+
+
+def split_tokens_by_script(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Split a mixed token list into (cjk_tokens, latin_tokens)."""
+    cjk = [t for t in tokens if _CJK_CHAR_RE.match(t)]
+    latin = [t for t in tokens if _LATIN_WORD_RE.match(t)]
+    return cjk, latin
+
+
+def _utterance_error_counts(ref_toks: list[str], hyp_toks: list[str]) -> tuple[int, int, int, int]:
+    """Return (S, D, I, N) for a single utterance."""
+    if not ref_toks:
+        return 0, 0, len(hyp_toks), 0
+    if not hyp_toks:
+        return 0, len(ref_toks), 0, len(ref_toks)
+    out = jiwer.process_words(" ".join(ref_toks), " ".join(hyp_toks))
+    return out.substitutions, out.deletions, out.insertions, len(ref_toks)
+
+
+def _corpus_error_counts(
+    ref_token_lists: list[list[str]],
+    hyp_token_lists: list[list[str]],
+) -> tuple[int, int, int, int]:
+    """Compute corpus-level (S, D, I, N) using jiwer's exact Levenshtein alignment."""
+    total_s = 0
+    total_d = 0
+    total_i = 0
+    total_n = 0
+    for ref_toks, hyp_toks in zip(ref_token_lists, hyp_token_lists):
+        s, d, i, n = _utterance_error_counts(ref_toks, hyp_toks)
+        total_s += s
+        total_d += d
+        total_i += i
+        total_n += n
+    return total_s, total_d, total_i, total_n
+
+
+def compute_mer(
+    references: list[str],
+    hypotheses: list[str],
+    normalizer: TextNormalizer | None = None,
+) -> float:
+    """Compute corpus-level Mixed Error Rate (CJK char-level + Latin word-level)."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+    ref_lists = [tokenize_mixed(r, norm) for r in references]
+    hyp_lists = [tokenize_mixed(h, norm) for h in hypotheses]
+    s, d, i, n = _corpus_error_counts(ref_lists, hyp_lists)
+    if n == 0:
+        return 0.0 if i == 0 else 1.0
+    return (s + d + i) / n
+
+
+def compute_script_breakdown(
+    references: list[str],
+    hypotheses: list[str],
+    normalizer: TextNormalizer | None = None,
+) -> dict[str, float | int | None]:
+    """Compute separate CJK character error rate and embedded Latin/English word error rate."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+
+    ref_cjk_lists: list[list[str]] = []
+    hyp_cjk_lists: list[list[str]] = []
+    ref_lat_lists: list[list[str]] = []
+    hyp_lat_lists: list[list[str]] = []
+
+    for r, h in zip(references, hypotheses):
+        r_cjk, r_lat = split_tokens_by_script(tokenize_mixed(r, norm))
+        h_cjk, h_lat = split_tokens_by_script(tokenize_mixed(h, norm))
+        ref_cjk_lists.append(r_cjk)
+        hyp_cjk_lists.append(h_cjk)
+        ref_lat_lists.append(r_lat)
+        hyp_lat_lists.append(h_lat)
+
+    cs, cd, ci, cn = _corpus_error_counts(ref_cjk_lists, hyp_cjk_lists)
+    ls, ld, li, ln = _corpus_error_counts(ref_lat_lists, hyp_lat_lists)
+
+    return {
+        "cjk_cer": ((cs + cd + ci) / cn) if cn > 0 else None,
+        "cjk_ref_tokens": cn,
+        "latin_wer": ((ls + ld + li) / ln) if ln > 0 else None,
+        "latin_ref_tokens": ln,
+    }
+
+
+def compute_cer(
+    references: list[str],
+    hypotheses: list[str],
+    normalizer: TextNormalizer | None = None,
+) -> float:
+    """Compute corpus-level Character Error Rate (ignoring spaces)."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+    ref_lists = [list(norm(r).replace(" ", "")) for r in references]
+    hyp_lists = [list(norm(h).replace(" ", "")) for h in hypotheses]
+    s, d, i, n = _corpus_error_counts(ref_lists, hyp_lists)
+    if n == 0:
+        return 0.0 if i == 0 else 1.0
+    return (s + d + i) / n
+
+
+def compute_wer(
+    references: list[str],
+    hypotheses: list[str],
+    normalizer: TextNormalizer | None = None,
+) -> float:
+    """Compute corpus-level Word Error Rate (space-delimited words)."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+    ref_lists = [norm(r).split() for r in references]
+    hyp_lists = [norm(h).split() for h in hypotheses]
+    s, d, i, n = _corpus_error_counts(ref_lists, hyp_lists)
+    if n == 0:
+        return 0.0 if i == 0 else 1.0
+    return (s + d + i) / n
+
+
+@dataclass(frozen=True)
+class BootstrapResult:
+    mer_a: float
+    mer_b: float
+    diff_b_minus_a: float
+    relative_reduction_pct: float
+    ci95_low: float
+    ci95_high: float
+    p_value: float
+    significant: bool
+    num_samples: int
+    num_bootstrap: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mer_a_pct": round(self.mer_a * 100.0, 2),
+            "mer_b_pct": round(self.mer_b * 100.0, 2),
+            "diff_b_minus_a_pct": round(self.diff_b_minus_a * 100.0, 2),
+            "relative_reduction_pct": round(self.relative_reduction_pct, 2),
+            "ci95_diff_pct": [round(self.ci95_low * 100.0, 2), round(self.ci95_high * 100.0, 2)],
+            "p_value": round(self.p_value, 4),
+            "significant_p05": self.significant,
+            "num_samples": self.num_samples,
+            "num_bootstrap": self.num_bootstrap,
+        }
+
+
+def paired_bootstrap_mer_test(
+    references: list[str],
+    hypotheses_a: list[str],
+    hypotheses_b: list[str],
+    num_bootstrap: int = 1000,
+    seed: int = 42,
+    normalizer: TextNormalizer | None = None,
+) -> BootstrapResult:
+    """Paired bootstrap significance test comparing baseline (A) vs candidate (B) on corpus MER.
+
+    Two-sided p-value tests H0: MER(B) == MER(A). Negative diff_b_minus_a means B is better than A.
+    """
+    n_utt = len(references)
+    if n_utt == 0 or len(hypotheses_a) != n_utt or len(hypotheses_b) != n_utt:
+        raise ValueError("references, hypotheses_a, and hypotheses_b must be non-empty and equal length")
+
+    norm = normalizer or TextNormalizer()
+    counts_a: list[tuple[int, int]] = []
+    counts_b: list[tuple[int, int]] = []
+
+    for r, ha, hb in zip(references, hypotheses_a, hypotheses_b):
+        rt = tokenize_mixed(r, norm)
+        sa, da, ia, na = _utterance_error_counts(rt, tokenize_mixed(ha, norm))
+        sb, db, ib, nb = _utterance_error_counts(rt, tokenize_mixed(hb, norm))
+        counts_a.append((sa + da + ia, na))
+        counts_b.append((sb + db + ib, nb))
+
+    total_err_a = sum(e for e, _ in counts_a)
+    total_err_b = sum(e for e, _ in counts_b)
+    total_ref = sum(n for _, n in counts_a)
+
+    mer_a = (total_err_a / total_ref) if total_ref > 0 else 0.0
+    mer_b = (total_err_b / total_ref) if total_ref > 0 else 0.0
+    observed_diff = mer_b - mer_a
+    rel_red = ((mer_a - mer_b) / mer_a * 100.0) if mer_a > 0 else 0.0
+
+    rng = random.Random(seed)
+    diffs: list[float] = []
+    ge_zero = 0
+    le_zero = 0
+
+    for _ in range(num_bootstrap):
+        err_a = 0
+        err_b = 0
+        ref_n = 0
+        for _ in range(n_utt):
+            idx = rng.randrange(n_utt)
+            ea, na = counts_a[idx]
+            eb, _ = counts_b[idx]
+            err_a += ea
+            err_b += eb
+            ref_n += na
+        d = ((err_b - err_a) / ref_n) if ref_n > 0 else 0.0
+        diffs.append(d)
+        if d >= 0.0:
+            ge_zero += 1
+        if d <= 0.0:
+            le_zero += 1
+
+    diffs.sort()
+    ci_low = diffs[int(0.025 * num_bootstrap)]
+    ci_high = diffs[min(int(0.975 * num_bootstrap), num_bootstrap - 1)]
+    # Two-sided bootstrap p-value from the proportion crossing zero
+    p_one_sided = min(ge_zero, le_zero) / float(num_bootstrap)
+    p_value = min(1.0, 2.0 * p_one_sided)
+
+    return BootstrapResult(
+        mer_a=mer_a,
+        mer_b=mer_b,
+        diff_b_minus_a=observed_diff,
+        relative_reduction_pct=rel_red,
+        ci95_low=ci_low,
+        ci95_high=ci_high,
+        p_value=p_value,
+        significant=p_value < 0.05,
+        num_samples=n_utt,
+        num_bootstrap=num_bootstrap,
+    )
+
+
+@dataclass
+class ASRMetrics:
+    mer: float
+    cer: float
+    wer: float
+    cjk_cer: float | None
+    latin_wer: float | None
+    substitutions: int
+    deletions: int
+    insertions: int
+    ref_tokens: int
+    num_samples: int
+    hallucination_rate: float
+    repetition_loop_rate: float
+    rtf: float | None = None
+    worst_samples: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mer": round(self.mer, 6),
+            "mer_pct": round(self.mer * 100.0, 2),
+            "cer": round(self.cer, 6),
+            "cer_pct": round(self.cer * 100.0, 2),
+            "wer": round(self.wer, 6),
+            "wer_pct": round(self.wer * 100.0, 2),
+            "cjk_cer": round(self.cjk_cer, 6) if self.cjk_cer is not None else None,
+            "cjk_cer_pct": round(self.cjk_cer * 100.0, 2) if self.cjk_cer is not None else None,
+            "latin_wer": round(self.latin_wer, 6) if self.latin_wer is not None else None,
+            "latin_wer_pct": round(self.latin_wer * 100.0, 2) if self.latin_wer is not None else None,
+            "substitutions": self.substitutions,
+            "deletions": self.deletions,
+            "insertions": self.insertions,
+            "ref_tokens": self.ref_tokens,
+            "num_samples": self.num_samples,
+            "hallucination_rate": round(self.hallucination_rate, 6),
+            "hallucination_pct": round(self.hallucination_rate * 100.0, 2),
+            "repetition_loop_rate": round(self.repetition_loop_rate, 6),
+            "rtf": round(self.rtf, 4) if self.rtf is not None else None,
+            "worst_samples": self.worst_samples,
+        }
+
+
+def evaluate_predictions(
+    references: list[str],
+    hypotheses: list[str],
+    durations_sec: list[float] | None = None,
+    total_inference_sec: float | None = None,
+    normalizer: TextNormalizer | None = None,
+    top_k_errors: int = 10,
+) -> ASRMetrics:
+    """Compute full ASR metric suite (MER, CJK/Latin breakdown, CER, WER, hallucination, RTF)."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+
+    ref_mixed = [tokenize_mixed(r, norm) for r in references]
+    hyp_mixed = [tokenize_mixed(h, norm) for h in hypotheses]
+
+    s, d, i, n = _corpus_error_counts(ref_mixed, hyp_mixed)
+    mer = ((s + d + i) / n) if n > 0 else (0.0 if i == 0 else 1.0)
+    cer = compute_cer(references, hypotheses, norm)
+    wer = compute_wer(references, hypotheses, norm)
+    breakdown = compute_script_breakdown(references, hypotheses, norm)
+
+    hallucinations = 0
+    loops = 0
+    per_sample: list[dict[str, Any]] = []
+
+    for idx, (ref_raw, hyp_raw, r_toks, h_toks) in enumerate(
+        zip(references, hypotheses, ref_mixed, hyp_mixed)
+    ):
+        dur = durations_sec[idx] if durations_sec is not None else None
+        h_res = detect_hallucination(h_toks, r_toks, audio_duration_sec=dur)
+        if h_res.is_hallucination:
+            hallucinations += 1
+        if h_res.has_repetition_loop:
+            loops += 1
+
+        ss, dd, ii, nn = _utterance_error_counts(r_toks, h_toks)
+        sample_mer = ((ss + dd + ii) / nn) if nn > 0 else (0.0 if ii == 0 else 1.0)
+        per_sample.append(
+            {
+                "index": idx,
+                "mer": round(sample_mer, 4),
+                "reference": ref_raw,
+                "hypothesis": hyp_raw,
+                "hallucination": h_res.is_hallucination,
+                "repeated_phrase": h_res.repeated_phrase,
+            }
+        )
+
+    per_sample.sort(key=lambda item: item["mer"], reverse=True)
+    num_samples = len(references)
+
+    rtf: float | None = None
+    if total_inference_sec is not None and durations_sec is not None:
+        total_audio = sum(durations_sec)
+        if total_audio > 0:
+            rtf = total_inference_sec / total_audio
+
+    return ASRMetrics(
+        mer=mer,
+        cer=cer,
+        wer=wer,
+        cjk_cer=breakdown["cjk_cer"],  # type: ignore[arg-type]
+        latin_wer=breakdown["latin_wer"],  # type: ignore[arg-type]
+        substitutions=s,
+        deletions=d,
+        insertions=i,
+        ref_tokens=n,
+        num_samples=num_samples,
+        hallucination_rate=(hallucinations / num_samples) if num_samples else 0.0,
+        repetition_loop_rate=(loops / num_samples) if num_samples else 0.0,
+        rtf=rtf,
+        worst_samples=per_sample[:top_k_errors],
+    )
