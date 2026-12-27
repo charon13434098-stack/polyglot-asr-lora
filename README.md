@@ -1,144 +1,195 @@
+<div align="center">
+
 # Polyglot ASR LoRA
 
 **Code-Switching Multilingual Speech Recognition (`ZH` · `JP` · `EN`) Optimization & Edge Deployment**
 
-A reproducible research & engineering repository for optimizing multilingual code-switching ASR (`Chinese-English`, `Japanese-English`) without sacrificing monolingual accuracy—combining parameter-efficient fine-tuning (`LoRA`, `DoRA`, `PiSSA`), monolingual anti-forgetting replay, cross-architecture evaluation (`Whisper-large-v3-turbo` vs. `Qwen3-ASR-0.6B`), and native local deployment (`Apple Silicon MLX` & `faster-whisper / CTranslate2`).
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Tests](https://img.shields.io/badge/tests-99%20passed-brightgreen)](#quick-start)
+[![Ruff](https://img.shields.io/badge/lint-ruff%20clean-261230)](#quick-start)
+[![Edge Backends](https://img.shields.io/badge/edge-Apple%20MLX%20%7C%20CTranslate2-000000)](#5-export--local-edge-benchmark)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<p>
+  <a href="#verified-results-at-a-glance">Verified Results</a> ·
+  <a href="#pipeline-overview">Pipeline</a> ·
+  <a href="#experimental-design">Experimental Design</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#4-code-switching-error-analysis--dashboard">Error Dashboard</a> ·
+  <a href="#5-export--local-edge-benchmark">Edge Benchmark</a> ·
+  <a href="#6-live-microphone--ab-demo">Live Demo</a>
+</p>
+
+</div>
+
+A reproducible research & engineering repository for optimizing **Chinese–English / Japanese–English code-switching ASR** without sacrificing monolingual accuracy—combining parameter-efficient fine-tuning (`LoRA`, `DoRA`, `PiSSA`), balanced monolingual anti-forgetting replay, cross-architecture comparison (`Whisper-large-v3-turbo` vs. `Qwen3-ASR-0.6B`), deep code-switching error diagnostics, and native local deployment (`Apple Silicon MLX` & `faster-whisper / CTranslate2`).
+
+---
+
+## Verified Results at a Glance
+
+Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / EN ($n = 350$ each) under unified NFKC + OpenCC `t2s` normalization ([`docs/results.md`](docs/results.md)):
+
+| Model / Experiment | Method / Scope | Replay | ASCEND MER ↓ | ASCEND CJK / EN ↓ | FLEURS-ZH CER ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER ↓ | Bootstrap vs. Base |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `whisper-large-v3-turbo` | Zero-shot (809M) | — | 20.07% | 18.17% / 43.48% | **8.56%** | 6.10% | 4.76% | baseline (`RTF 0.0273`) |
+| `qwen3-asr-0.6b` | Zero-shot (600M) | — | 11.34% | 9.64% / 26.39% | **7.55%** | 9.00% | 4.77% | baseline (`RTF 0.0381`) |
+| `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 12.00% / 22.32% | 11.53% | 5.41% | 7.30% | **-34.81% rel** ($p = 0.006$) |
+| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | **4.64%** | **4.74%** | **-45.34% rel** ($p < 0.001$) |
+| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`thinker`) | 20% | **10.01%** | **8.12%** / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p < 0.001$) |
+
+### Key Verified Findings
+1. **Embedded English rescued on Whisper (-51.2% relative)**: All-linear LoRA + 15% replay (`exp2`) slashed Whisper's embedded English bottleneck from **43.48% → 21.21%** and overall `ASCEND MER` from **20.07% → 10.97%** (**-45.34% rel**, $p < 0.001$), surpassing zero-shot `Qwen3-ASR-0.6B` (`11.34%`) while preserving Japanese (`4.64%`) and English (`4.74%`).
+2. **Cross-architecture divergence in replay resistance (`exp2` vs. `exp5`)**: `exp5_qwen3_asr_lora` reached the lowest code-switching MER (**10.01%**), but even with **20% replay**, tuning the generative `thinker` caused notable monolingual drift on `FLEURS-ZH` (`7.55% → 16.72%`) and `FLEURS-JA` (`9.00% → 11.62%`). Whisper's encoder–decoder `exp2` with **15% replay** fully protected JA/EN and bounded ZH shift (`10.17%`).
+3. **DoRA engineering insight**: PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) on every micro-batch; pairing `gradient_checkpointing=True` with `grad_acc=8` across `fc1/fc2` multiplies overhead to 16× per step (>29 s/step on L4 vs. 4.4 s/step for LoRA). Disable gradient checkpointing and lower `grad_acc` for practical DoRA speed.
+
+*(Stage 3 Whisper DoRA/PiSSA ablations and Stage 5 post-merge `exp2` edge benchmarks are tracked in [`docs/results.md`](docs/results.md). Local Apple M1 hardware smoke tests on `faster-whisper` INT8 vs. `mlx-whisper` FP16 are verified end-to-end.)*
 
 ---
 
 ## Why This Exists
 
-Off-the-shelf ASR models perform well on clean monolingual speech, yet still struggle in real multilingual workflows:
-1. **Intra-sentential code-switching** (e.g., `"我刚才做了个 refactor，然后跑了 unit test"` or `"今日は remote work でとても convenient です"`), where forcing a single language token causes phonetic transliteration errors or skipped words.
-2. **Catastrophic forgetting**: naive fine-tuning on small code-switching corpora lowers CS error rates while degrading clean monolingual ZH/JA/EN performance.
+Off-the-shelf ASR models perform well on clean monolingual speech, yet still fail in everyday multilingual workflows:
+1. **Intra-sentential code-switching** (e.g., `"我刚才做了个 refactor，然后跑了 unit test"` or `"今日は remote work でとても convenient です"`), where forcing one language token causes phonetic transliteration or dropped words.
+2. **Catastrophic forgetting**: naive fine-tuning on small code-switching corpora degrades clean monolingual ZH / JA / EN accuracy.
 3. **Decoding hallucinations**: repetition loops at silence boundaries or language switches.
-4. **Deployment gap**: most fine-tuning tutorials stop at a PyTorch checkpoint instead of merging, quantizing, and benchmarking real local RTF.
+4. **Deployment gap**: most fine-tuning repos stop at a PyTorch adapter instead of merging, quantizing, diagnosing errors, and benchmarking real local RTF.
+
+---
+
+## Pipeline Overview
+
+```mermaid
+flowchart LR
+    DATA["Datasets<br/>ASCEND · SwitchLingua<br/>+ 15% FLEURS Replay"] --> TRAIN["PEFT Training<br/>Whisper (LoRA / DoRA / PiSSA)<br/>Qwen3-ASR (Thinker LoRA)"]
+    TRAIN --> EVAL["Unified Eval<br/>MER · CJK-CER · EN-WER<br/>Hallucination · Bootstrap CI"]
+    EVAL --> DIAG["Diagnostics<br/>polyglot-asr analyze / dashboard<br/>Boundary & Transliteration Diffs"]
+    TRAIN --> EXP["Safe Edge Export<br/>Merge -> CTranslate2 & MLX<br/>Path & PiSSA Safeguards"]
+    EXP --> BENCH["Local Edge Suite<br/>benchmark-edge (RTF / Peak RSS)<br/>& live A/B Microphone Demo"]
+```
 
 ---
 
 ## Experimental Design
 
 ### Models
-* **Primary Backbone**: [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) (809M, 32-layer encoder + 4-layer decoder) — evaluated across `LoRA (attn-only)`, `LoRA (all-linear)`, `DoRA`, and `PiSSA`.
-* **Cross-Architecture Comparison**: [`Qwen/Qwen3-ASR-0.6B`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) (`arXiv:2601.21337`, Apache 2.0) — multimodal audio-LLM architecture trained and evaluated on the identical data mix and MER pipeline.
+- **Primary Backbone**: [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) (809M, 32-layer encoder + 4-layer decoder) — evaluated across `LoRA (attn-only)`, `LoRA (all-linear)`, `DoRA`, and `PiSSA`.
+- **Cross-Architecture Comparison**: [`Qwen/Qwen3-ASR-0.6B`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) (`arXiv:2601.21337`, Apache 2.0) — multimodal audio-LLM trained and evaluated on the identical data mix and MER pipeline.
 
 ### Datasets & Anti-Forgetting Suite
 | Role | Dataset | Coverage |
 | :--- | :--- | :--- |
-| **Core ZH-EN Code-Switching** | [`CAiRE/ASCEND`](https://huggingface.co/datasets/CAiRE/ASCEND) | ~10.6h spontaneous Chinese-English dialogue |
-| **JA-EN / ZH-EN Code-Switching** | [`Shelton1013/SwitchLingua_audio`](https://huggingface.co/datasets/Shelton1013/SwitchLingua_audio) | NeurIPS multi-language code-switching audio (`jpn` / `zho`, optional gated) |
-| **Monolingual Anti-Forgetting Regression** | [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) | `cmn_hans_cn` (ZH), `ja_jp` (JA), `en_us` (EN) |
-| **Replay Regularization (15%)** | `google/fleurs` train slices | Balanced ZH / JA / EN replay mixed into CS batches |
+| **Core ZH–EN Code-Switching** | [`CAiRE/ASCEND`](https://huggingface.co/datasets/CAiRE/ASCEND) | ~10.6h spontaneous Chinese–English dialogue |
+| **JA–EN / ZH–EN Code-Switching** | [`Shelton1013/SwitchLingua_audio`](https://huggingface.co/datasets/Shelton1013/SwitchLingua_audio) | Multi-language code-switching audio (`jpn` / `zho`, optional gated) |
+| **Monolingual Regression Suite** | [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) | `cmn_hans_cn` (ZH), `ja_jp` (JA), `en_us` (EN) |
+| **Replay Regularization (15%–20%)** | `google/fleurs` train slices | Balanced ZH / JA / EN replay mixed into CS batches |
 
 ### Unified Evaluation Metrics
-* **MER (Mixed Error Rate)** + **Per-Script Breakdown (`CJK CER` / `Latin WER`)**: character-level for CJK (`Han` / `Hiragana` / `Katakana`) and word-level for Latin/English under a single Levenshtein alignment (`src/polyglot_asr/metrics/mer.py`), paired with NFKC + optional OpenCC `t2s` normalization.
-* **Statistical Significance**: Paired Bootstrap resampling (`polyglot-asr compare`, 1000 resamples, 95% CI & two-sided $p$-value) over saved `predictions/*.jsonl`.
-* **Monolingual Regression**: `FLEURS-ZH CER`, `FLEURS-JA CER`, `FLEURS-EN WER`.
-* **Reliability & Speed**: Hallucination / repetition-loop rate (`src/polyglot_asr/metrics/hallucination.py`) and Real-Time Factor (`RTF`).
+- **MER (Mixed Error Rate)** + **Per-Script Breakdown (`CJK CER` / `Latin WER`)**: character-level for CJK (`Han` / `Hiragana` / `Katakana`) and word-level for Latin/English under a single Levenshtein alignment (`src/polyglot_asr/metrics/mer.py`), with NFKC + optional OpenCC `t2s` normalization.
+- **Statistical Significance**: Paired Bootstrap resampling (`polyglot-asr compare`, 1,000 resamples, 95% CI & two-sided $p$-value, excluding zero-token draws) over saved `predictions/*.jsonl`.
+- **Reliability & Efficiency**: Overlap-aware repetition-loop & length-blowup detector (`src/polyglot_asr/metrics/hallucination.py`), Real-Time Factor (`RTF`), and process Peak RSS.
 
 ---
 
 ## Quick Start
 
-### 1. Local Installation (Evaluation & Edge CLI)
+### 1. Local Installation
 ```bash
 git clone https://github.com/charon13434098-stack/polyglot-asr-lora.git
 cd polyglot-asr-lora
+
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e ".[dev]"
-pytest
+pytest -q && ruff check .
 ```
 
-For local Apple Silicon inference (`mlx-whisper`) or cross-platform quantized inference (`faster-whisper`):
+Add edge inference backends as needed:
 ```bash
-pip install -e ".[export]"
-# On Apple Silicon Macs:
-pip install -e ".[mlx]"
+pip install -e ".[export]"   # faster-whisper / CTranslate2 (cross-platform)
+pip install -e ".[mlx]"      # mlx-whisper (Apple Silicon Macs)
 ```
 
-### 2. Google Colab Execution (Recommended Workflow)
-Open the thin notebooks in `notebooks/` directly on Google Colab (each notebook clones this repo, mounts Google Drive for checkpoint persistence, and calls `scripts/`):
+### 2. Google Colab Training & Export Workflow
+Open the thin notebooks in `notebooks/` on Colab (each mounts Google Drive for checkpoint persistence and invokes `scripts/`):
 
-1. [`notebooks/01_eval_baseline.ipynb`](notebooks/01_eval_baseline.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/01_eval_baseline.ipynb) — **Stage 0 & 1** (L4, ~3 CU): verify datasets & record zero-shot baselines (`exp0_baseline.yaml`).
-2. [`notebooks/02_train_ablation.ipynb`](notebooks/02_train_ablation.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/02_train_ablation.ipynb) — **Stage 2–4** (L4 smoke test → A100 full runs): run `exp1` → `exp5` ablations with automatic Drive backup.
-3. [`notebooks/03_export_and_report.ipynb`](notebooks/03_export_and_report.ipynb) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/03_export_and_report.ipynb) — **Stage 5** (L4, ~2 CU): merge best PEFT adapter, export to CTranslate2 (`faster-whisper`) / MLX, and regenerate `docs/results.md`.
+| Notebook | Colab | Stage & Budget | Purpose |
+| :--- | :---: | :--- | :--- |
+| [`01_eval_baseline.ipynb`](notebooks/01_eval_baseline.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/01_eval_baseline.ipynb) | Stage 0–1 (L4, ~3 CU) | Verify datasets & record zero-shot baselines (`exp0`) |
+| [`02_train_ablation.ipynb`](notebooks/02_train_ablation.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/02_train_ablation.ipynb) | Stage 2–4 (L4 / A100) | Run `exp1` → `exp5` ablations with auto-resume |
+| [`03_export_and_report.ipynb`](notebooks/03_export_and_report.ipynb) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/charon13434098-stack/polyglot-asr-lora/blob/main/notebooks/03_export_and_report.ipynb) | Stage 5 (L4, ~2 CU) | Merge adapter, export CT2 / MLX & run local Mac benchmark |
 
-See [`docs/experiment_plan.md`](docs/experiment_plan.md) for the exact step-by-step Colab Compute Unit budget and checklist.
+See [`docs/experiment_plan.md`](docs/experiment_plan.md) for the full Compute Unit budget and checklist.
 
-### 3. Local CLI Usage
+### 3. Core Local CLI Commands
 ```bash
-# Transcribe a multilingual audio clip locally (auto-selects MLX on Apple Silicon, else faster-whisper)
+# Offline transcription (auto-selects MLX on Apple Silicon, else faster-whisper)
 polyglot-asr transcribe sample.wav --model exports/whisper-turbo-cs-mlx --timestamps
 
-# Score predictions with CJK+EN Mixed Error Rate (MER) + per-script breakdown
+# Compute MER + CJK-CER / EN-WER + hallucination breakdown
 polyglot-asr score --ref refs.txt --hyp hyps.txt
 
-# Paired Bootstrap significance test (p-value & 95% CI) between two model runs
-polyglot-asr compare --pred-a outputs/exp0_baseline/predictions/base.jsonl --pred-b outputs/exp2/predictions/lora.jsonl
+# Paired Bootstrap significance test (ID/index-aligned with reference validation)
+polyglot-asr compare --pred-a outputs/base.jsonl --pred-b outputs/lora.jsonl
 
-# Aggregate multiple Colab evaluation summaries into docs/results.md
+# Aggregate multiple eval_summary.json files into Markdown
 polyglot-asr merge-reports outputs/*/eval_summary.json -o docs/results.md
 ```
 
-### 4. Inspect code-switch errors
-
-Use the JSONL files written by the evaluation runner. Each line needs string fields `reference` and `hypothesis`. Optional fields are `id` or `index`, and `duration` in seconds.
+### 4. Code-Switching Error Analysis & Dashboard
+Diagnose single runs or compare baseline vs. fine-tuned JSONL predictions (`reference`, `hypothesis`, optional `id`/`index`/`duration`):
 
 ```bash
 A=outputs/exp0_baseline/predictions/whisper-large-v3-turbo-zero-shot__ascend_test.jsonl
 B=outputs/exp2_whisper_lora_all/eval/predictions/exp2_whisper_lora_all__ascend_test.jsonl
+
+# Markdown + JSON error attribution
 polyglot-asr analyze --predictions "$A" -o outputs/baseline-analysis
+
+# Paired A vs. B attribution + standalone interactive HTML dashboard
 polyglot-asr dashboard --pred-a "$A" --pred-b "$B" --top-k 10 --bootstrap 1000 --seed 42 -o outputs/analysis
 ```
 
-Both commands write `error_analysis.md` and `error_analysis.json`. The second also writes `dashboard.html`. Open it directly to search raw text and filter normalized alignments by error tag, reference switch count, or change in MER. No server or external assets are needed. Either command accepts one or two runs. Two runs are matched by unique ID, then by index if IDs are absent, otherwise by row. References must match exactly after pairing.
+- **Standalone `dashboard.html`**: Open directly in any browser (no server or CDN required) to search transcripts, inspect inline token diffs, and filter by error tag, reference code-switch bucket (`0`, `1–2`, `3+`), or MER delta.
+- **Attribution Taxonomy**: Tags **code-switch boundary edits**, **embedded English errors** (including Latin → Han/Kana phonetic transliteration heuristics), **CJK edits**, and **hallucination / repetition loops / dropped outputs**. Boundary and script tags can co-occur symmetrically while each edit contributes once to MER.
+- **Normalization Parity**: Supports `--no-t2s`, `--keep-case`, and `--keep-punct` across `score`, `compare`, `analyze`, and `dashboard` to match runner settings (`opencc-python-reimplemented` enables `t2s`).
 
-- The aligner follows MER normalization and tokenization. Install `opencc-python-reimplemented` for Traditional-to-Simplified conversion or pass `--no-t2s` to disable it. Reports record whether OpenCC ran. Use `--keep-case` and `--keep-punct` on `score`, `compare`, `analyze` or `dashboard` to match the runner’s normalization settings. MER still counts CJK characters and Latin words or numbers. Punctuation is retained for CER and WER.
-- A boundary edit touches either reference token beside a script change or inserts into the gap. English tags cover Latin words and numbers. A Latin-to-Han/Kana substitution is a possible transliteration, not proof of one. Tags may overlap. Each edit contributes once to MER. Edit rates divide by all reference tokens. Hallucination, repetition, length blowup and dropped-output rates divide by utterances.
-- Buckets with 0, 1–2 and 3+ reference switches use corpus MER. Paired reports give the bootstrap interval and two-sided p-value. Draws without reference tokens are excluded from both estimates. JSON records `valid_bootstrap_draws`. Negative B − A means improvement. The Markdown ranks utterance changes with inline edits. JSON `improved` and `regressed` contain zero-based offsets into `utterances`, which holds both alignments.
-
-### 5. Verify exports and benchmark local inference
-
-Run a synthetic smoke test with the base install. It uses a built-in one-second fixture, fixed transcripts and synthetic timings. No model is loaded.
-
+### 5. Export & Local Edge Benchmark
+Run an offline synthetic smoke test with zero model downloads:
 ```bash
 polyglot-asr benchmark-edge --mock -o outputs/edge-smoke
 ```
 
-For real measurements use local Whisper exports. The merge step needs the training dependencies. For example, install `pip install -e ".[train,export]"` for CT2. The dry run lists missing dependencies and exits nonzero when any are missing. Verification checks nonempty artifacts and reports logical bytes.
-
+Validate export dependencies/artifacts and benchmark real quantized local models:
 ```bash
+# Pre-flight dependency check & structural artifact verification
 python scripts/run_export.py --dry-run --ct2-dir exports/ct2-int8
-python scripts/run_export.py --verify-only --ct2-dir exports/ct2-int8
-polyglot-asr benchmark-edge --config faster-whisper:int8:exports/ct2-int8 \
-  --device cpu --hardware "Local CPU" --audio data/01.wav data/02.wav --ref data/refs.txt --repeats 3
+python scripts/run_export.py --verify-only --ct2-dir exports/ct2-int8 --mlx-dir exports/mlx-fp16 --mlx-precision float16
+
+# Multi-backend hardware benchmark + optional JSONL export for `dashboard`
+polyglot-asr benchmark-edge \
+  --config faster-whisper:int8:exports/ct2-int8 \
+  --config mlx-whisper:float16:exports/mlx-fp16 \
+  --device cpu --hardware "Apple Silicon Mac" \
+  --audio data/01.wav data/02.wav --ref data/refs.txt \
+  --dataset-label ASCEND --repeats 3 --write-predictions -o outputs/edge
 ```
 
-Use separate directories for the adapter, merged model and each export. Nested paths are rejected. Nonempty outputs require `--force` or `--overwrite`. CT2 deletes the entire selected output directory when forced. With `--verify-only`, add `--mlx-precision float16` or `--mlx-quantize` to check quantization metadata.
+- **Export Safety Guards**: Rejects nested/overlapping paths across adapter, merged, CT2, and MLX directories; refuses non-empty output directories unless `--force`/`--overwrite` is passed; explicitly saves Whisper `feature_extractor` + `tokenizer` for Transformers 5.x compatibility; protects PiSSA checkpoints from residual drift by saving initial factors (`pissa_initial`) and converting to standard LoRA.
+- **Measurement Rigor**: Each `--config` runs in an isolated worker process measuring cold load, deterministic `temperature=0` scoring pass (separated from repeated warm latency timing), `output_consistent` stability, RTF, disk MB, and Peak RSS MB. For MLX conversion (`float16` / `4-bit`), pass `--mlx-converter` pointing to [`mlx-examples/whisper/convert.py`](https://raw.githubusercontent.com/ml-explore/mlx-examples/main/whisper/convert.py).
 
-PiSSA training saves the initial factors in `pissa_initial` next to the checkpoints. Keep them for resume and conversion. Export the converted LoRA in `best_adapter`. Raw PiSSA checkpoints require the original factors and PEFT’s `path_initial_model_for_weight_conversion`.
-
-Repeat `--config BACKEND:PRECISION:PATH` to compare configurations. Use a separate export directory per stored precision. CT2 accepts `int8`, `int8_float16` and `float16` as runtime compute types where supported by the device. MLX accepts `float16` and `4-bit`. For MLX export, install `.[train,mlx]` and supply `--mlx-dir` and `--mlx-converter` pointing to the local [mlx-examples Whisper converter](https://raw.githubusercontent.com/ml-explore/mlx-examples/main/whisper/convert.py). Add `--mlx-quantize` for 4-bit. The packaged inference library does not include that script.
-
+### 6. Live Microphone & A/B Demo
 ```bash
-python scripts/run_benchmark_edge.py --config mlx-whisper:float16:exports/mlx-fp16 \
-  --config mlx-whisper:4-bit:exports/mlx-4bit --hardware "Apple Silicon Mac" \
-  --audio data/01.wav data/02.wav --ref data/refs.txt -o outputs/edge
-```
-
-Each real configuration runs in a fresh process. Cold load includes backend import and model initialization. An untimed pass scores each clip at temperature zero before latency repeats begin. JSON records the decoding parameters and whether all repeats match those transcripts in `output_consistent`. Warm seconds sum the mean inference time for each clip, excluding file decoding. RTF divides that sum by total audio seconds. Peak RSS measures the whole worker on macOS/Linux and excludes separate device memory. Disk and memory use decimal MB.
-
-The optional UTF-8 reference file has one line per clip in argument order. With `--ref`, add `--write-predictions` to save numbered JSONL files for `analyze` or `dashboard` (for example, `01-faster-whisper-int8.jsonl` and `02-mlx-whisper-float16.jsonl`). See [the export notebook](notebooks/03_export_and_report.ipynb) for the paired Mac workflow. Deltas use the first configuration as baseline and are in percentage points. `benchmark_edge.json` includes transcripts and exact sizes. `benchmark_edge.md` includes the Stage 5 table plus timing and accuracy details. Use `--dataset-label ASCEND` only for the corresponding test split. By default the column reads `MER ↓`. The command leaves the verified results file untouched.
-
-### 6. Record or upload a clip
-
-```bash
+# Instant offline preview (no model weights needed)
 polyglot-asr live --mock --model-b B
-# After stopping the preview, run either local backend
+
+# Real local side-by-side A/B comparison
 polyglot-asr live --backend faster-whisper --model exports/base-ct2 --model-b exports/ct2-int8 --device cpu
 polyglot-asr live --backend mlx-whisper --model exports/mlx-fp16 --model-b exports/mlx-4bit --precision-b 4-bit
 ```
 
-Open the loopback address printed by the command. Clients can also POST raw audio bytes to `/api/transcribe` (legacy alias `/transcribe`). Record, then stop to transcribe, or choose a WAV, MP3, M4A or FLAC file. Microphone clips and PCM16 WAV work with the base install. Compressed files require PyAV (`pip install av`, included with the edge backends). The server accepts up to 32 MiB and ten minutes of audio per request, with a 30-second read deadline. Uploads and health checks run concurrently while inference runs one request at a time. Audio stays in memory and is split near quiet windows for long clips. The page shows separate inference latency, RTF and highlighted tokens per model. Omit `--model-b` for a single run. Stop the server with Ctrl+C.
+- Record directly from the browser microphone or upload `.wav` / `.mp3` / `.m4a` / `.flac` clips (or POST raw bytes to `/api/transcribe`).
+- Uses `ThreadingHTTPServer` with a 32 MiB / 10-minute / 30s upload guard, band-limited windowed-sinc anti-aliasing resampling, quiet-window audio chunking, and serialized backend execution—showing per-model latency, RTF, and highlighted CJK/Latin code-switch tokens side by side.
 
 ---
 
@@ -147,29 +198,31 @@ Open the loopback address printed by the command. Clients can also POST raw audi
 ```text
 polyglot-asr-lora/
 ├── configs/                     # Reproducible YAML specs for datasets & Exp 0–5
+├── docs/
+│   ├── experiment_plan.md       # Colab execution playbook & CU budget
+│   └── results.md               # Verified Stage 1–4 ablation tables & Stage 5 template
+├── notebooks/                   # Colab runners (01 baseline, 02 train, 03 export)
+├── scripts/                     # CLI wrappers (run_eval, run_train_*, run_export, run_benchmark_edge)
 ├── src/polyglot_asr/
-│   ├── metrics/                 # NFKC/OpenCC normalizer, MER/CER/WER, hallucination detector
-│   ├── data/                    # HF dataset loaders, 15% replay mixer, Seq2Seq collator
+│   ├── metrics/                 # NFKC/OpenCC normalizer, MER/CER/WER, overlap-aware hallucination detector
+│   ├── data/                    # Zero-decode HF loaders, 15% replay mixer, Seq2Seq collator
 │   ├── train/                   # Whisper PEFT (LoRA/DoRA/PiSSA) & Qwen3-ASR LoRA trainers
-│   ├── eval/                    # Unified evaluation runner & Markdown report generator
-│   ├── demo/                    # Loopback microphone and upload demo
-│   ├── export/                  # PEFT merge -> CTranslate2 & MLX converter + RTF benchmarker
-│   └── cli.py                   # Local `polyglot-asr` CLI
-├── scripts/                     # Thin CLI wrappers invoked from Colab or terminal
-├── notebooks/                   # Colab runner notebooks (01 baseline, 02 train, 03 export)
-├── docs/                        # Colab execution playbook & benchmark results table
-└── tests/                       # Local unit tests for metrics, normalizer, mixer, reporting
+│   ├── eval/                    # Eval runner, Markdown report, error_analysis & interactive dashboard
+│   ├── export/                  # Safe PEFT merge/CT2/MLX converter, edge runtime & isolated benchmarker
+│   ├── demo/                    # Loopback microphone/upload A/B live transcription server
+│   └── cli.py                   # `polyglot-asr` CLI entry point
+└── tests/                       # 99 unit, spectral, concurrency & safety tests (pytest + ruff)
 ```
 
 ---
 
 ## References
-* **LoRA-Whisper**: Song et al., *LoRA-Whisper: Parameter-Efficient and Extensible Multilingual ASR* (`arXiv:2406.06619`)
-* **LoRA Language Experts**: *Efficient Multilingual ASR Finetuning via LoRA Language Experts* (`arXiv:2506.21555`)
-* **Qwen3-ASR**: Qwen Team, *Qwen3-ASR Technical Report* (`arXiv:2601.21337`)
-* **DoRA**: Liu et al., *DoRA: Weight-Decomposed Low-Rank Adaptation* (`arXiv:2402.09353`)
-* **PiSSA**: Meng et al., *PiSSA: Principal Singular Values and Singular Vectors Adaptation* (`arXiv:2404.02948`)
-* **ASCEND**: Lovenia et al., *ASCEND: A Spontaneous Chinese-English Dataset for Code-switching in Multi-turn Conversation* (`arXiv:2112.06223`)
+- **LoRA-Whisper**: Song et al., *LoRA-Whisper: Parameter-Efficient and Extensible Multilingual ASR* (`arXiv:2406.06619`)
+- **LoRA Language Experts**: *Efficient Multilingual ASR Finetuning via LoRA Language Experts* (`arXiv:2506.21555`)
+- **Qwen3-ASR**: Qwen Team, *Qwen3-ASR Technical Report* (`arXiv:2601.21337`)
+- **DoRA**: Liu et al., *Weight-Decomposed Low-Rank Adaptation* (`arXiv:2402.09353`)
+- **PiSSA**: Meng et al., *Principal Singular Values and Singular Vectors Adaptation* (`arXiv:2404.02948`)
+- **ASCEND**: Lovenia et al., *A Spontaneous Chinese–English Dataset for Code-Switching in Multi-Turn Conversation* (`arXiv:2112.06223`)
 
 ## License
 MIT License — see [`LICENSE`](LICENSE).
