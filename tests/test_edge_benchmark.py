@@ -1,5 +1,6 @@
 import json
 import runpy
+import shlex
 import sys
 import wave
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from polyglot_asr.cli import main
+from polyglot_asr.cli import build_parser, main
 from polyglot_asr.export import benchmark, converter
 from polyglot_asr.export.runtime import EdgeModel, load_transcriber
 
@@ -257,3 +258,119 @@ def test_verify_only_requested_mlx_precision(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="quantization.*float16"):
         runpy.run_path(str(script), run_name="__main__")
+
+
+@pytest.mark.parametrize("backend", ["faster-whisper", "mlx-whisper", "mlx"])
+def test_transcribe_decodes_wav_before_backend(backend, tmp_path, monkeypatch, capsys):
+    wav = wav_file(tmp_path / "clip.wav")
+    segment = SimpleNamespace(start=0, end=0.5, text="hello")
+    predict = Mock(return_value=([segment], None))
+    if backend == "faster-whisper":
+        factory = Mock(return_value=SimpleNamespace(transcribe=predict))
+        monkeypatch.setitem(
+            sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory)
+        )
+    else:
+        predict.return_value = {"text": "hello", "segments": [vars(segment)]}
+        monkeypatch.setitem(
+            sys.modules, "mlx_whisper", SimpleNamespace(transcribe=predict)
+        )
+    main(["transcribe", str(wav), "--backend", backend, "--model", "local", "--json"])
+    samples = predict.call_args.args[0]
+    assert samples.shape == (8000,) and samples.dtype == "float32"
+    assert json.loads(capsys.readouterr().out)["text"] == "hello"
+
+
+def test_legacy_ct2_uses_default_mel_bins_only(tmp_path, monkeypatch):
+    for name in ("config.json", "model.bin", "tokenizer.json"):
+        (tmp_path / name).write_text("{}")
+    config = EdgeModel("faster-whisper", "int8", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="preprocessor_config"):
+        config.verify()
+    (tmp_path / "vocabulary.txt").write_text("token")
+    assert config.verify() == 11
+    model = SimpleNamespace(model=SimpleNamespace(n_mels=80))
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        SimpleNamespace(WhisperModel=Mock(return_value=model)),
+    )
+    assert callable(load_transcriber(config))
+    model.model.n_mels = 128
+    with pytest.raises(ValueError, match="preprocessor_config"):
+        load_transcriber(config)
+    (tmp_path / "preprocessor_config.json").touch()
+    with pytest.raises(FileNotFoundError, match="preprocessor_config"):
+        config.verify()
+
+
+def test_benchmark_predictions_feed_dashboard(tmp_path):
+    wav = wav_file(tmp_path / "clip.wav")
+    refs = tmp_path / "refs.txt"
+    refs.write_text("hello\n")
+    args = [
+        "benchmark-edge",
+        "--config",
+        "mock:mock:A",
+        "--config",
+        "mock:mock:B",
+        "--audio",
+        str(wav),
+        "--write-predictions",
+        "-o",
+        str(tmp_path),
+    ]
+    with pytest.raises(SystemExit):
+        main(args)
+    main([*args, "--ref", str(refs)])
+    a, b = sorted(tmp_path.glob("*.jsonl"))
+    assert a.name == "01-mock-mock.jsonl" and b.name == "02-mock-mock.jsonl"
+    for path in (a, b):
+        row = json.loads(path.read_text())
+        assert (
+            row["index"] == 0 and row["duration"] == 0.5 and row["reference"] == "hello"
+        )
+    main(["dashboard", "--pred-a", str(a), "--pred-b", str(b), "-o", str(tmp_path)])
+    assert (tmp_path / "dashboard.html").is_file()
+    assert json.loads((tmp_path / "error_analysis.json").read_text())["sources"] == {
+        "A": a.name,
+        "B": b.name,
+    }
+
+
+def test_export_notebook_pairs_local_benchmark_and_dashboard(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    nb = json.loads((root / "notebooks/03_export_and_report.ipynb").read_text())
+    lines = [
+        line.strip().removesuffix(" &&")
+        for cell in nb["cells"]
+        for line in cell["source"]
+    ]
+    parser = build_parser()
+    bench, dashboard = [
+        parser.parse_args(shlex.split(line)[1:])
+        for line in lines
+        if line.startswith("polyglot-asr ")
+    ]
+    assert (
+        bench.command == "benchmark-edge"
+        and bench.dataset_label
+        and bench.write_predictions
+    )
+    assert bench.ref and bench.audio and dashboard.command == "dashboard"
+    assert dashboard.output == bench.output
+    for i, (spec, name) in enumerate(
+        zip(bench.config, [dashboard.pred_a, dashboard.pred_b], strict=True), 1
+    ):
+        backend, precision, _ = spec.split(":", 2)
+        assert name == f"{bench.output}/{i:02d}-{backend}-{precision}.jsonl"
+    verify = next(
+        line for line in lines if "--verify-only" in line and "--mlx-dir" in line
+    )
+    script = root / "scripts/run_export.py"
+    check = Mock(return_value=1)
+    monkeypatch.setattr(converter, "verify_export", check)
+    monkeypatch.setattr(sys, "argv", shlex.split(verify)[1:])
+    runpy.run_path(str(script), run_name="__main__")
+    check.assert_any_call(bench.config[0].split(":", 2)[2], "faster-whisper", None)
+    check.assert_any_call(bench.config[1].split(":", 2)[2], "mlx-whisper", "float16")

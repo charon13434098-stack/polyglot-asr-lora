@@ -6,6 +6,7 @@ import itertools
 import json
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import perf_counter
 
@@ -97,10 +98,8 @@ def transcribe_clip(samples, engines, normalizer):
 def make_server(models, port=8765, device="auto", language=None):
     if not 1 <= len(models) <= 2:
         raise ValueError("Provide one or two models")
-    engines = []
     for model in models:
         model.verify()
-        engines.append((model, load_transcriber(model, device, language)))
     norm = TextNormalizer()
     page = _PAGE.replace(
         "@mode",
@@ -110,7 +109,14 @@ def make_server(models, port=8765, device="auto", language=None):
     )
     page = page.replace("@layout", "A / B" if len(models) == 2 else "Single model")
 
-    inference_lock = threading.Lock()
+    # MLX streams are thread-local. Load and run both models on one persistent
+    # worker while HTTP threads keep accepting uploads and health checks.
+    worker = ThreadPoolExecutor(max_workers=1)
+
+    class DemoServer(ThreadingHTTPServer):
+        def server_close(self):
+            super().server_close()
+            worker.shutdown(wait=True)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -157,7 +163,7 @@ def make_server(models, port=8765, device="auto", language=None):
                 self.reply(404, {"error": "Unknown endpoint"})
 
         def do_POST(self):
-            if self.path != "/transcribe":
+            if self.path not in {"/transcribe", "/api/transcribe"}:
                 self.reply(404, {"error": "Unknown endpoint"})
                 return
             allowed = {
@@ -184,16 +190,21 @@ def make_server(models, port=8765, device="auto", language=None):
                 self.reply(400, {"error": str(exc)})
                 return
             try:
-                with inference_lock:
-                    result = transcribe_clip(samples, engines, norm)
+                result = worker.submit(transcribe_clip, samples, engines, norm).result()
             except (ValueError, RuntimeError, OSError) as exc:
                 self.reply(500, {"error": str(exc)})
                 return
             self.reply(200, result)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    server.daemon_threads = True
-    return server
+    try:
+        engines = [
+            (model, worker.submit(load_transcriber, model, device, language).result())
+            for model in models
+        ]
+        return DemoServer(("127.0.0.1", port), Handler)
+    except BaseException:
+        worker.shutdown(wait=True)
+        raise
 
 
 def run_cli(args):
@@ -279,7 +290,7 @@ async function send(blob){
   if(blob.size>32*1024*1024)throw Error('Upload exceeds 32 MiB');
   if(url)URL.revokeObjectURL(url);
   by('player').src=url=URL.createObjectURL(blob);by('player').hidden=false;
-  const res=await fetch('/transcribe',{method:'POST',body:blob}),data=await res.json();
+  const res=await fetch('/api/transcribe',{method:'POST',body:blob}),data=await res.json();
   if(!res.ok)throw Error(data.error);
   statusLine.textContent=data.duration_s.toFixed(2)+' s audio · '+data.chunks+' chunk(s)';
   data.results.forEach((m,i)=>{

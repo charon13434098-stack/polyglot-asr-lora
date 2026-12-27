@@ -50,15 +50,17 @@ def _measure(model: EdgeModel, files, device, language, repeats):
     # Score once before timing so repeat count cannot affect later clips.
     predictions = [predict(read_clip(path)) for path in files]
     consistent = True
-    elapsed = audio = 0.0
+    elapsed = 0.0
+    durations = []
     for path, expected in zip(files, predictions, strict=True):
         samples = read_clip(path)
-        audio += len(samples) / RATE
+        durations.append(len(samples) / RATE)
         start = perf_counter()
         outputs = [predict(samples) for _ in range(repeats)]
         elapsed += (perf_counter() - start) / repeats
         if any(text != expected for text in outputs):
             consistent = False
+    audio = sum(durations)
     # Fixtures are intentionally synthetic and never presented as hardware timings.
     if mock:
         load, elapsed = 0.0, 0.01 * audio
@@ -71,6 +73,7 @@ def _measure(model: EdgeModel, files, device, language, repeats):
         "warm_inference_s": elapsed,
         "rtf": elapsed / audio,
         "audio_s": audio,
+        "durations_s": durations,
         "peak_rss_mb": None if mock else _peak_rss_mb(),
         "transcripts": predictions,
         "decoding_parameters": decoding_parameters(model.backend, language),
@@ -156,7 +159,7 @@ def benchmark_markdown(report):
         .strip()
     )
     metric = f"{label} MER ↓" if label else "MER ↓"
-    lines = ["## Local Edge Deployment Benchmark (Post-Merge)", ""]
+    lines = ["## Local Edge Deployment Benchmark", ""]
     if report["results"][0]["synthetic"]:
         lines += ["> Synthetic mock data. No hardware measurements.", ""]
     lines += [
@@ -201,6 +204,8 @@ def run_cli(args):
     if args.mock:
         models.append(EdgeModel("mock", "mock"))
     refs = Path(args.ref).read_text(encoding="utf-8").splitlines() if args.ref else None
+    if args.write_predictions and refs is None:
+        raise ValueError("--write-predictions requires --ref")
     report = benchmark_edge(
         models,
         args.audio,
@@ -218,4 +223,19 @@ def run_cli(args):
     (path / "benchmark_edge.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if args.write_predictions:
+        for i, row in enumerate(report["results"], 1):
+            name = f"{i:02d}-{row['backend']}-{row['precision']}.jsonl"
+            with (path / name).open("w", encoding="utf-8") as out:
+                for index, (ref, hyp, duration) in enumerate(
+                    zip(refs, row["transcripts"], row["durations_s"], strict=True)
+                ):
+                    record = {
+                        "index": index,
+                        "audio": report["files"][index],
+                        "reference": ref,
+                        "hypothesis": hyp,
+                        "duration": duration,
+                    }
+                    print(json.dumps(record, ensure_ascii=False), file=out)
     print(md)

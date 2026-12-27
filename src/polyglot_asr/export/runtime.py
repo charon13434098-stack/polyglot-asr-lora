@@ -73,6 +73,9 @@ def load_transcriber(config: EdgeModel, device="auto", language=None):
             path, device=device, compute_type=config.precision, local_files_only=True
         )
 
+        if not (Path(path) / "preprocessor_config.json").is_file() and model.model.n_mels != 80:
+            raise ValueError("Non-default mel dimensions require preprocessor_config.json")
+
         def transcribe(samples):
             segments, _ = model.transcribe(samples, **options)
             return " ".join(s.text.strip() for s in segments).strip()

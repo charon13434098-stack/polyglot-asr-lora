@@ -30,11 +30,17 @@ def _cmd_transcribe(args: argparse.Namespace) -> None:
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-    if backend == "mlx":
+    # Pass the same PCM to both backends. Their path loaders depend on
+    # external ffmpeg (MLX) or PyAV's removed metadata_errors option.
+    from polyglot_asr.export.runtime import decode_audio
+
+    # Preserve support for long local recordings. Live uploads stay bounded.
+    samples = decode_audio(audio_path.read_bytes(), max_seconds=float("inf"))
+    if backend in {"mlx", "mlx-whisper"}:
         import mlx_whisper
 
         res = mlx_whisper.transcribe(
-            str(audio_path),
+            samples,
             path_or_hf_repo=args.model,
             language=args.language,
         )
@@ -45,7 +51,7 @@ def _cmd_transcribe(args: argparse.Namespace) -> None:
 
         model = WhisperModel(args.model, device=args.device, compute_type=args.compute_type)
         raw_segs, _ = model.transcribe(
-            str(audio_path),
+            samples,
             beam_size=args.beam_size,
             language=args.language,
             vad_filter=args.vad,
@@ -162,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("transcribe", help="Transcribe a local audio file via MLX or faster-whisper.")
     p_tr.add_argument("audio", help="Path to audio file (.wav, .mp3, .m4a, .flac).")
     p_tr.add_argument("--model", required=True, help="Local exported model dir or Hugging Face repo ID.")
-    p_tr.add_argument("--backend", choices=["auto", "mlx", "faster-whisper"], default="auto")
+    p_tr.add_argument("--backend", choices=["auto", "mlx", "mlx-whisper", "faster-whisper"], default="auto")
     p_tr.add_argument("--language", default=None, help="Optional language code (omit for code-switching auto-detect).")
     p_tr.add_argument("--device", default="auto", help="faster-whisper device (auto/cpu/cuda).")
     p_tr.add_argument("--compute-type", default="int8", help="faster-whisper compute type (int8/float16/int8_float16).")
@@ -217,6 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Repeat for each local export. First is the accuracy baseline.")
     edge.add_argument("--audio", nargs="+", default=[], help="Audio clips in reference order.")
     edge.add_argument("--ref", help="UTF-8 transcripts, one line per clip.")
+    edge.add_argument("--write-predictions", action="store_true",
+                      help="Write paired JSONL for analyze/dashboard (requires --ref).")
     edge.add_argument("--dataset-label", help="Dataset name for the MER column.")
     edge.add_argument("--hardware", help="Hardware label for the results table.")
     edge.add_argument("--repeats", type=int, default=1)
@@ -242,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in {"analyze", "dashboard", "compare", "score", "live", "benchmark-edge"}:
+    if args.command in {"transcribe", "analyze", "dashboard", "compare", "score", "live", "benchmark-edge"}:
         try:
             args.func(args)
         except (ValueError, OSError, ImportError) as exc:

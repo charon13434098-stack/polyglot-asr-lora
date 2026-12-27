@@ -270,9 +270,16 @@ def verify_export(directory, backend, precision=None):
     path = Path(directory)
     required = {
         "hf": ["config.json", "model.safetensors|model.safetensors.index.json|pytorch_model.bin"],
-        "faster-whisper": ["config.json", "model.bin", "tokenizer.json", "preprocessor_config.json"],
+        "faster-whisper": ["config.json", "model.bin", "tokenizer.json"],
         "mlx-whisper": ["config.json", "weights.safetensors|weights.npz"],
     }[backend]
+    if backend == "faster-whisper":
+        # Older Systran Whisper checkpoints use the default 80 mel bins and
+        # ship vocabulary.txt without a preprocessor. Keep modern exports strict.
+        if (path / "preprocessor_config.json").exists() or not (path / "vocabulary.txt").is_file():
+            required.append("preprocessor_config.json")
+        else:
+            required.append("vocabulary.txt")
     index = path / "model.safetensors.index.json"
     if backend == "hf" and index.is_file():
         shards = json.loads(index.read_text(encoding="utf-8")).get("weight_map")

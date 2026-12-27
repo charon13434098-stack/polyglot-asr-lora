@@ -127,7 +127,7 @@ python scripts/run_benchmark_edge.py --config mlx-whisper:float16:exports/mlx-fp
 
 Each real configuration runs in a fresh process. Cold load includes backend import and model initialization. An untimed pass scores each clip at temperature zero before latency repeats begin. JSON records the decoding parameters and whether all repeats match those transcripts in `output_consistent`. Warm seconds sum the mean inference time for each clip, excluding file decoding. RTF divides that sum by total audio seconds. Peak RSS measures the whole worker on macOS/Linux and excludes separate device memory. Disk and memory use decimal MB.
 
-The optional UTF-8 reference file has one line per clip in argument order. Deltas use the first configuration as baseline and are in percentage points. `benchmark_edge.json` includes transcripts and exact sizes. `benchmark_edge.md` includes the Stage 5 table plus timing and accuracy details. Use `--dataset-label ASCEND` only for the corresponding test split. By default the column reads `MER ↓`. The command leaves the verified results file untouched.
+The optional UTF-8 reference file has one line per clip in argument order. With `--ref`, add `--write-predictions` to save numbered JSONL files for `analyze` or `dashboard` (for example, `01-faster-whisper-int8.jsonl` and `02-mlx-whisper-float16.jsonl`). See [the export notebook](notebooks/03_export_and_report.ipynb) for the paired Mac workflow. Deltas use the first configuration as baseline and are in percentage points. `benchmark_edge.json` includes transcripts and exact sizes. `benchmark_edge.md` includes the Stage 5 table plus timing and accuracy details. Use `--dataset-label ASCEND` only for the corresponding test split. By default the column reads `MER ↓`. The command leaves the verified results file untouched.
 
 ### 6. Record or upload a clip
 
@@ -138,7 +138,7 @@ polyglot-asr live --backend faster-whisper --model exports/base-ct2 --model-b ex
 polyglot-asr live --backend mlx-whisper --model exports/mlx-fp16 --model-b exports/mlx-4bit --precision-b 4-bit
 ```
 
-Open the loopback address printed by the command. Record, then stop to transcribe, or choose a WAV, MP3, M4A or FLAC file. Microphone clips and PCM16 WAV work with the base install. Compressed files require PyAV (`pip install av`, included with the edge backends). The server accepts up to 32 MiB and ten minutes of audio per request, with a 30-second read deadline. Uploads and health checks run concurrently while inference runs one request at a time. Audio stays in memory and is split near quiet windows for long clips. The page shows separate inference latency, RTF and highlighted tokens per model. Omit `--model-b` for a single run. Stop the server with Ctrl+C.
+Open the loopback address printed by the command. Clients can also POST raw audio bytes to `/api/transcribe` (legacy alias `/transcribe`). Record, then stop to transcribe, or choose a WAV, MP3, M4A or FLAC file. Microphone clips and PCM16 WAV work with the base install. Compressed files require PyAV (`pip install av`, included with the edge backends). The server accepts up to 32 MiB and ten minutes of audio per request, with a 30-second read deadline. Uploads and health checks run concurrently while inference runs one request at a time. Audio stays in memory and is split near quiet windows for long clips. The page shows separate inference latency, RTF and highlighted tokens per model. Omit `--model-b` for a single run. Stop the server with Ctrl+C.
 
 ---
 

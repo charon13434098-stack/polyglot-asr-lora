@@ -187,3 +187,25 @@ def test_live_trickle_upload_has_absolute_deadline(monkeypatch, request_demo):
         assert response.status == 400 and "error" in json.loads(response.read())
     finally:
         conn.close()
+
+
+def test_api_and_legacy_route_share_model_thread(monkeypatch, request):
+    workers = []
+
+    def load(*args):
+        owner = threading.current_thread()
+        workers.append(owner)
+
+        def predict(samples):
+            assert threading.current_thread() is owner
+            return "今天 code review"
+
+        return predict
+
+    monkeypatch.setattr(live, "load_transcriber", load)
+    demo = request.getfixturevalue("request_demo")
+    assert len(workers) == 2 and workers[0] is workers[1]
+    for route in ("/api/transcribe", "/transcribe"):
+        status, data = demo(route, pcm())
+        assert status == 200 and data["results"][0]["switches"] == 1
+    assert demo("/api/transcribe", pcm(), Origin="null")[0] == 403
