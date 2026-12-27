@@ -212,8 +212,8 @@ class _Qwen3ASRBackend:
                 try:
                     model = cls.from_pretrained(model_id, torch_dtype=dtype, trust_remote_code=True)
                     break
-                except Exception:
-                    continue
+                except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
+                    logger.debug("Could not load %s: %s", cls_name, exc)
         if model is None:
             raise RuntimeError(f"Could not load {model_id}. Install qwen-asr.")
         if adapter_path:
@@ -285,7 +285,7 @@ def _load_existing_results(output_dir: str | Path | None, resume: bool) -> dict[
         if isinstance(existing, dict):
             logger.info("Resuming from existing summary at %s", summary_path)
             return existing
-    except Exception as exc:
+    except (ValueError, OSError, AttributeError) as exc:
         logger.warning("Failed to parse existing summary %s (%s); starting fresh.", summary_path, exc)
     return {}
 
@@ -318,6 +318,11 @@ def run_eval_config(
             "experiment_name": cfg.get("experiment_name", "eval"),
             "description": cfg.get("description", ""),
             "opencc_active": normalizer.opencc_active,
+            "normalizer": {
+                "convert_t2s": normalizer.convert_t2s,
+                "lowercase": normalizer.lowercase,
+                "strip_punctuation": normalizer.strip_punctuation,
+            },
             "results": results,
         }
 
@@ -369,7 +374,7 @@ def run_eval_config(
                         for idx, (r, h, d) in enumerate(zip(refs, hyps, durations)):
                             f.write(
                                 json.dumps(
-                                    {"index": idx, "reference": r, "hypothesis": h, "duration": round(d, 3)},
+                                    {"index": idx, "reference": r, "hypothesis": h, "duration": float(d)},
                                     ensure_ascii=False,
                                 )
                                 + "\n"

@@ -24,7 +24,7 @@ def compute_replay_sample_counts(
         raise ValueError(f"replay_ratio must be in [0, 1), got {replay_ratio}")
 
     # total_replay / (primary_count + total_replay) = replay_ratio
-    total_replay = int(round(primary_count * replay_ratio / (1.0 - replay_ratio)))
+    total_replay = round(primary_count * replay_ratio / (1.0 - replay_ratio))
     base = total_replay // num_replay_sources
     rem = total_replay % num_replay_sources
     return [base + (1 if idx < rem else 0) for idx in range(num_replay_sources)]

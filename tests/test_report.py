@@ -2,7 +2,11 @@ import json
 from pathlib import Path
 
 from polyglot_asr.cli import main as cli_main
-from polyglot_asr.eval.report import build_comparison_markdown, merge_eval_summaries, save_eval_summary
+from polyglot_asr.eval.report import (
+    build_comparison_markdown,
+    merge_eval_summaries,
+    save_eval_summary,
+)
 
 
 def test_report_generation_and_merge(tmp_path: Path):

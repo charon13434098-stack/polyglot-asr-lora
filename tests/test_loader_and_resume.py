@@ -112,4 +112,42 @@ def test_eval_runner_reuses_model_and_auto_resumes(tmp_path: Path, monkeypatch):
     summary2 = runner.run_eval_config(cfg, resume=True)
     assert created_backends == []
     assert transcribe_calls == []
-    assert json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))["results"] == summary2["results"]
+    assert (
+        json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))[
+            "results"
+        ]
+        == summary2["results"]
+    )
+
+
+def test_runner_round_trips_duration_at_blowup_threshold(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from polyglot_asr.eval.error_analysis import analyze_predictions, load_predictions
+
+    text = " ".join(f"word{i}" for i in range(24))
+    backend = Mock()
+    backend.transcribe.return_value = ([text], 0.1)
+    monkeypatch.setattr(runner, "_create_backend", lambda cfg: backend)
+    monkeypatch.setattr(
+        runner,
+        "load_asr_split",
+        lambda **kw: {"text": [text], "duration": [1.9999]},
+    )
+    cfg = {
+        "output_dir": str(tmp_path),
+        "models": [{"name": "mock"}],
+        "eval_suites": [{"name": "test", "dataset": "fixture"}],
+        "normalizer": {
+            "lowercase": False,
+            "strip_punctuation": False,
+            "convert_t2s": False,
+        },
+    }
+    summary = runner.run_eval_config(cfg, datasets_cfg={"mock": True})
+    assert summary["normalizer"] == cfg["normalizer"]
+    rows = load_predictions(tmp_path / "predictions/mock__test.jsonl")
+    assert rows[0]["duration"] == 1.9999
+    flags = analyze_predictions(rows)["utterances"][0]["A"]["flags"]
+    assert "length_blowup" not in flags
+    assert summary["results"]["mock"]["test"]["hallucination_rate"] == 0

@@ -29,6 +29,74 @@ def _resolve_dtype(name: str):
     }.get(name.lower(), torch.bfloat16)
 
 
+def _prepare_adapter(model, config, output_dir: Path, resume_from_checkpoint):
+    """Keep the original PiSSA factors so export never reruns randomized SVD."""
+    from peft import get_peft_model
+
+    if not str(config.init_lora_weights).lower().startswith("pissa"):
+        return get_peft_model(model, config), None
+
+    initial = output_dir / "pissa_initial"
+    if resume_from_checkpoint:
+        import torch
+        from peft import LoraConfig, PeftModel
+        from peft.tuners.lora import LoraLayer
+
+        if (
+            Path(resume_from_checkpoint).resolve().parent != output_dir.resolve()
+            or not (initial / "adapter_config.json").is_file()
+        ):
+            raise ValueError(
+                "Resume PiSSA from a checkpoint alongside its original pissa_initial"
+            )
+        # Restore W - B0 A0 before Trainer loads the checkpoint's trained factors.
+        saved = LoraConfig.from_pretrained(str(initial))
+        saved.init_lora_weights = True
+        model = PeftModel.from_pretrained(
+            model, str(initial), config=saved, is_trainable=True
+        )
+        with torch.no_grad():
+            for layer in model.modules():
+                if isinstance(layer, LoraLayer):
+                    layer.get_base_layer().weight.sub_(
+                        layer.get_delta_weight("default")
+                    )
+        saved.init_lora_weights = config.init_lora_weights
+    else:
+        initial.mkdir(exist_ok=False)
+        model = get_peft_model(model, config)
+        model.save_pretrained(initial)
+    return model, initial
+
+
+def _save_adapter(model, adapter_dir: Path, initial: Path | None) -> None:
+    if initial is None:
+        model.save_pretrained(adapter_dir)
+        return
+    init = model.peft_config["default"].init_lora_weights
+    model.save_pretrained(
+        adapter_dir, path_initial_model_for_weight_conversion=str(initial)
+    )
+    config = json.loads(
+        (adapter_dir / "adapter_config.json").read_text(encoding="utf-8")
+    )
+    if config.get("init_lora_weights") is not True:
+        raise RuntimeError(
+            "PEFT did not convert PiSSA to LoRA. Check the installed PEFT version."
+        )
+    (adapter_dir / "pissa_conversion_meta.json").write_text(
+        json.dumps(
+            {
+                "init_lora_weights": init,
+                "initial_adapter": initial.name,
+                "converted_to": "lora",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
 def train_whisper_peft(
     cfg: dict[str, Any],
     smoke_test: bool = False,
@@ -37,7 +105,7 @@ def train_whisper_peft(
 ) -> Path:
     """Train a Whisper PEFT adapter (LoRA / DoRA / PiSSA) from a YAML config dict."""
     import torch
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig
     from transformers import (
         Seq2SeqTrainer,
         Seq2SeqTrainingArguments,
@@ -106,7 +174,9 @@ def train_whisper_peft(
         use_dora=bool(peft_cfg.get("use_dora", False)),
         init_lora_weights=peft_cfg.get("init_lora_weights", True),
     )
-    model = get_peft_model(model, lora_config)
+    model, initial_adapter = _prepare_adapter(
+        model, lora_config, output_dir, resume_from_checkpoint
+    )
     model.print_trainable_parameters()
 
     # Load datasets (smoke_test limits sample count so validation completes in ~2 minutes on T4/L4)
@@ -218,7 +288,7 @@ def train_whisper_peft(
     train_result = trainer.train(resume_from_checkpoint=resume_from_checkpoint)
 
     adapter_dir = output_dir / "best_adapter"
-    model.save_pretrained(adapter_dir)
+    _save_adapter(model, adapter_dir, initial_adapter)
     processor.save_pretrained(adapter_dir)
 
     meta = {

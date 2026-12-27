@@ -16,7 +16,7 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     with file_path.open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     if not isinstance(data, dict):
-        raise ValueError(f"Expected mapping at root of {file_path}, got {type(data).__name__}")
+        raise TypeError(f"Expected mapping at root of {file_path}, got {type(data).__name__}")
     return data
 
 

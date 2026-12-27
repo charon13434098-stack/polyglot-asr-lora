@@ -44,7 +44,7 @@ class Qwen3ASRLoRACollator:
     def _eos_token(self) -> str:
         tok = getattr(self.processor, "tokenizer", None)
         if tok is not None:
-            vocab = getattr(tok, "get_vocab", lambda: {})()
+            vocab = getattr(tok, "get_vocab", dict)()
             if "<|im_end|>" in vocab:
                 return "<|im_end|>"
             if getattr(tok, "eos_token", None):
@@ -149,7 +149,7 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
         asr = Qwen3ASRModel.from_pretrained(base_model_id, dtype=dtype)
         logger.info("Loaded Qwen3-ASR via qwen_asr.Qwen3ASRModel")
         return asr.model, asr.processor
-    except Exception as exc:
+    except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
         logger.info("qwen_asr.Qwen3ASRModel unavailable (%s); trying transformers_backend.", exc)
 
     # Path 2: qwen_asr transformers_backend classes directly
@@ -163,7 +163,7 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
         model = Qwen3ASRForConditionalGeneration.from_pretrained(base_model_id, torch_dtype=dtype)
         logger.info("Loaded Qwen3-ASR via qwen_asr.core.transformers_backend")
         return model, processor
-    except Exception as exc:
+    except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
         logger.info("qwen_asr.core.transformers_backend unavailable (%s); trying transformers fallback.", exc)
 
     # Path 3: Lazy fallback compatible with transformers 4.57+ (no unconditional AutoModelForMultimodalLM)
@@ -183,8 +183,8 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
                 model = cls.from_pretrained(base_model_id, torch_dtype=dtype, trust_remote_code=True)
                 logger.info("Loaded Qwen3-ASR via transformers.%s", cls_name)
                 return model, processor
-            except Exception:
-                continue
+            except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
+                logger.debug("Could not load %s: %s", cls_name, exc)
     raise RuntimeError(
         f"Could not load {base_model_id}. Install official package with: pip install qwen-asr"
     )

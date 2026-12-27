@@ -1,4 +1,7 @@
-from polyglot_asr.metrics.hallucination import detect_hallucination, detect_repetition_loop
+from polyglot_asr.metrics.hallucination import (
+    detect_hallucination,
+    detect_repetition_loop,
+)
 
 
 def test_detect_unigram_and_bigram_repetition_loops():
@@ -30,3 +33,8 @@ def test_detect_length_blowup():
     assert res.is_hallucination is True
     assert res.has_length_blowup is True
     assert res.length_ratio == 7.5
+
+
+def test_repetition_loop_overlapping_start():
+    tokens = list("babb") + list("aba") * 4
+    assert detect_repetition_loop(tokens) == (True, "a b a", 4)

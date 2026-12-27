@@ -161,6 +161,7 @@ class BootstrapResult:
     significant: bool
     num_samples: int
     num_bootstrap: int
+    valid_bootstrap_draws: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -173,6 +174,7 @@ class BootstrapResult:
             "significant_p05": self.significant,
             "num_samples": self.num_samples,
             "num_bootstrap": self.num_bootstrap,
+            "valid_bootstrap_draws": self.valid_bootstrap_draws,
         }
 
 
@@ -207,8 +209,10 @@ def paired_bootstrap_mer_test(
     total_err_b = sum(e for e, _ in counts_b)
     total_ref = sum(n for _, n in counts_a)
 
-    mer_a = (total_err_a / total_ref) if total_ref > 0 else 0.0
-    mer_b = (total_err_b / total_ref) if total_ref > 0 else 0.0
+    if not total_ref or num_bootstrap < 1:
+        raise ValueError("Bootstrap requires reference tokens and at least one draw")
+    mer_a = total_err_a / total_ref
+    mer_b = total_err_b / total_ref
     observed_diff = mer_b - mer_a
     rel_red = ((mer_a - mer_b) / mer_a * 100.0) if mer_a > 0 else 0.0
 
@@ -228,18 +232,23 @@ def paired_bootstrap_mer_test(
             err_a += ea
             err_b += eb
             ref_n += na
-        d = ((err_b - err_a) / ref_n) if ref_n > 0 else 0.0
+        if not ref_n:
+            continue
+        d = (err_b - err_a) / ref_n
         diffs.append(d)
         if d >= 0.0:
             ge_zero += 1
         if d <= 0.0:
             le_zero += 1
 
+    valid = len(diffs)
+    if not valid:
+        raise ValueError("No valid bootstrap draws with reference tokens. Increase --bootstrap.")
     diffs.sort()
-    ci_low = diffs[int(0.025 * num_bootstrap)]
-    ci_high = diffs[min(int(0.975 * num_bootstrap), num_bootstrap - 1)]
+    ci_low = diffs[int(0.025 * valid)]
+    ci_high = diffs[min(int(0.975 * valid), valid - 1)]
     # Two-sided bootstrap p-value from the proportion crossing zero
-    p_one_sided = min(ge_zero, le_zero) / float(num_bootstrap)
+    p_one_sided = min(ge_zero, le_zero) / valid
     p_value = min(1.0, 2.0 * p_one_sided)
 
     return BootstrapResult(
@@ -253,6 +262,7 @@ def paired_bootstrap_mer_test(
         significant=p_value < 0.05,
         num_samples=n_utt,
         num_bootstrap=num_bootstrap,
+        valid_bootstrap_draws=valid,
     )
 
 

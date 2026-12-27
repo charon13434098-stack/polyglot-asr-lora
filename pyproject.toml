@@ -34,7 +34,8 @@ export = [
     "faster-whisper>=1.1.0",
 ]
 mlx = [
-    "mlx-whisper>=0.4.0",
+    "mlx-whisper>=0.4.3",
+    "av>=12",
 ]
 qwen = [
     "qwen-asr>=0.0.1",

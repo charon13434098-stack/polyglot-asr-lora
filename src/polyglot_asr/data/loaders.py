@@ -76,13 +76,13 @@ def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
             try:
                 with io.BytesIO(raw_bytes) as buf:
                     return float(sf.info(buf).duration)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("Cannot read audio header: %s", exc)
         if path and os.path.exists(path):
             try:
                 return float(sf.info(path).duration)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.debug("Cannot read audio header: %s", exc)
     # Fallback: if audio was already decoded (e.g., synthetic in-memory test dataset)
     arr = audio_entry.get("array")
     sr = audio_entry.get("sampling_rate")

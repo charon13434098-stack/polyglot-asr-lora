@@ -15,7 +15,6 @@ class DataCollatorSpeechSeq2SeqWithPadding:
     max_label_length: int = 256
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        import torch
 
         input_features = [{"input_features": f["input_features"]} for f in features]
         batch = self.processor.feature_extractor.pad(input_features, return_tensors="pt")

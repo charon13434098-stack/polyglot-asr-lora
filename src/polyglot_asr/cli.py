@@ -67,22 +67,28 @@ def _cmd_transcribe(args: argparse.Namespace) -> None:
         print(text)
 
 
+def _normalizer(args: argparse.Namespace) -> TextNormalizer:
+    return TextNormalizer(
+        convert_t2s=not args.no_t2s,
+        lowercase=not args.keep_case,
+        strip_punctuation=not args.keep_punct,
+    )
+
+
 def _cmd_score(args: argparse.Namespace) -> None:
     refs = Path(args.ref).read_text(encoding="utf-8").splitlines()
     hyps = Path(args.hyp).read_text(encoding="utf-8").splitlines()
-    norm = TextNormalizer(
-        convert_t2s=not args.no_t2s,
-        lowercase=True,
-        strip_punctuation=True,
-    )
+    norm = _normalizer(args)
     metrics = evaluate_predictions(refs, hyps, normalizer=norm)
     print(json.dumps(metrics.to_dict(), ensure_ascii=False, indent=2))
 
 
 def _cmd_compare(args: argparse.Namespace) -> None:
     if args.pred_a and args.pred_b:
-        rows_a = [json.loads(line) for line in Path(args.pred_a).read_text(encoding="utf-8").splitlines() if line.strip()]
-        rows_b = [json.loads(line) for line in Path(args.pred_b).read_text(encoding="utf-8").splitlines() if line.strip()]
+        from polyglot_asr.eval.error_analysis import load_predictions, pair_predictions
+
+        rows_a = load_predictions(args.pred_a)
+        rows_b = pair_predictions(rows_a, load_predictions(args.pred_b))
         refs = [r["reference"] for r in rows_a]
         hyps_a = [r["hypothesis"] for r in rows_a]
         hyps_b = [r["hypothesis"] for r in rows_b]
@@ -93,7 +99,7 @@ def _cmd_compare(args: argparse.Namespace) -> None:
     else:
         raise ValueError("Provide either (--pred-a and --pred-b) JSONL files or (--ref, --hyp-a, --hyp-b) text files.")
 
-    norm = TextNormalizer(convert_t2s=not args.no_t2s, lowercase=True, strip_punctuation=True)
+    norm = _normalizer(args)
     res = paired_bootstrap_mer_test(
         references=refs,
         hypotheses_a=hyps_a,
@@ -108,6 +114,42 @@ def _cmd_compare(args: argparse.Namespace) -> None:
 def _cmd_merge_reports(args: argparse.Namespace) -> None:
     out = merge_eval_summaries(args.inputs, args.output)
     print(f"Merged {len(args.inputs)} report(s) into {out}")
+
+
+def _cmd_diagnostics(args):
+    from polyglot_asr.eval.dashboard import render_dashboard
+    from polyglot_asr.eval.error_analysis import (
+        analyze_predictions,
+        load_predictions,
+        write_reports,
+    )
+
+    report = analyze_predictions(
+        load_predictions(args.pred_a),
+        load_predictions(args.pred_b) if args.pred_b else None,
+        top_k=args.top_k, bootstrap=args.bootstrap, seed=args.seed,
+        normalizer=_normalizer(args),
+    )
+    report["sources"] = {"A": Path(args.pred_a).name}
+    if args.pred_b:
+        report["sources"]["B"] = Path(args.pred_b).name
+    output = Path(args.output)
+    write_reports(report, output)
+    if args.command == "dashboard":
+        (output / "dashboard.html").write_text(render_dashboard(report), encoding="utf-8")
+    print(f"Wrote {args.command} reports to {output}")
+
+
+def _cmd_benchmark(args):
+    from polyglot_asr.export.benchmark import run_cli
+
+    run_cli(args)
+
+
+def _cmd_live(args):
+    from polyglot_asr.demo.live_transcribe import run_cli
+
+    run_cli(args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -133,7 +175,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc = sub.add_parser("score", help="Compute MER/CJK-CER/EN-WER/hallucination rate from ref & hyp text files.")
     p_sc.add_argument("--ref", required=True, help="Reference transcripts (one per line).")
     p_sc.add_argument("--hyp", required=True, help="Hypothesis transcripts (one per line).")
-    p_sc.add_argument("--no-t2s", action="store_true", help="Disable Traditional-to-Simplified normalization.")
     p_sc.set_defaults(func=_cmd_score)
 
     p_cmp = sub.add_parser("compare", help="Run Paired Bootstrap significance test between baseline (A) and candidate (B).")
@@ -144,7 +185,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--hyp-b", default=None, help="Candidate hypothesis text file.")
     p_cmp.add_argument("--bootstrap", type=int, default=1000, help="Number of bootstrap resamples.")
     p_cmp.add_argument("--seed", type=int, default=42)
-    p_cmp.add_argument("--no-t2s", action="store_true")
     p_cmp.set_defaults(func=_cmd_compare)
 
     p_mr = sub.add_parser("merge-reports", help="Merge multiple eval_summary.json files into one Markdown table.")
@@ -152,13 +192,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_mr.add_argument("-o", "--output", default="docs/results.md", help="Output Markdown file path.")
     p_mr.set_defaults(func=_cmd_merge_reports)
 
+    scoring_commands = [p_sc, p_cmp]
+    for name, description in (
+        ("analyze", "Write token error diagnostics as JSON and Markdown."),
+        ("dashboard", "Write diagnostics plus a standalone interactive dashboard."),
+    ):
+        diag = sub.add_parser(name, help=description)
+        diag.add_argument("--pred-a", "--predictions", required=True, help="Predictions JSONL.")
+        diag.add_argument("--pred-b", help="Optional paired candidate JSONL.")
+        diag.add_argument("--top-k", type=int, default=10)
+        diag.add_argument("--bootstrap", type=int, default=1000)
+        diag.add_argument("--seed", type=int, default=42)
+        scoring_commands.append(diag)
+        diag.add_argument("-o", "--output", "--output-dir", default="outputs/analysis")
+        diag.set_defaults(func=_cmd_diagnostics)
+
+    for command in scoring_commands:
+        command.add_argument("--no-t2s", action="store_true", help="Disable Traditional-to-Simplified normalization.")
+        command.add_argument("--keep-case", action="store_true", help="Preserve letter case.")
+        command.add_argument("--keep-punct", action="store_true", help="Preserve punctuation during normalization.")
+
+    edge = sub.add_parser("benchmark-edge", help="Benchmark local exported Whisper models.")
+    edge.add_argument("--config", action="append", default=[], metavar="BACKEND:PRECISION:PATH",
+                      help="Repeat for each local export. First is the accuracy baseline.")
+    edge.add_argument("--audio", nargs="+", default=[], help="Audio clips in reference order.")
+    edge.add_argument("--ref", help="UTF-8 transcripts, one line per clip.")
+    edge.add_argument("--dataset-label", help="Dataset name for the MER column.")
+    edge.add_argument("--hardware", help="Hardware label for the results table.")
+    edge.add_argument("--repeats", type=int, default=1)
+    edge.add_argument("-o", "--output", "--output-dir", default="outputs/edge")
+    edge.set_defaults(func=_cmd_benchmark)
+
+    live = sub.add_parser("live", help="Serve local microphone and file transcription.")
+    live.add_argument("--port", type=int, default=8765)
+    live.add_argument("--backend", choices=["faster-whisper", "mlx-whisper"], default="faster-whisper")
+    live.add_argument("--model", help="Local model directory.")
+    live.add_argument("--model-b", help="Second directory for A/B comparison.")
+    live.add_argument("--precision", "--compute-type", help="Default int8 for CT2, float16 for MLX.")
+    live.add_argument("--precision-b", help="Defaults to the first model's precision.")
+    live.set_defaults(func=_cmd_live)
+    for command in (edge, live):
+        command.add_argument("--mock", action="store_true", help="Use synthetic predictions offline.")
+        command.add_argument("--device", default="auto", help="CT2 device (auto/cpu/cuda).")
+        command.add_argument("--language", help="Optional Whisper language hint.")
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    if args.command in {"analyze", "dashboard", "compare", "score", "live", "benchmark-edge"}:
+        try:
+            args.func(args)
+        except (ValueError, OSError, ImportError) as exc:
+            parser.error(str(exc))
+    else:
+        args.func(args)
 
 
 if __name__ == "__main__":

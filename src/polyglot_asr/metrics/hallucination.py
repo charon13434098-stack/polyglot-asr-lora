@@ -31,18 +31,15 @@ def detect_repetition_loop(
 
     upper_n = min(max_ngram, n // min_repeats)
     for k in range(min_ngram, upper_n + 1):
-        i = 0
-        while i + k * min_repeats <= n:
-            phrase = tokens[i : i + k]
-            repeats = 1
-            j = i + k
-            while j + k <= n and tokens[j : j + k] == phrase:
-                repeats += 1
-                j += k
+        # A run of m equal pairs at distance k contains 1 + floor(m/k)
+        # complete copies. Checking every offset also catches overlapping starts.
+        run = 0
+        for i in range(k, n):
+            run = run + 1 if tokens[i] == tokens[i - k] else 0
+            repeats = 1 + run // k
             if repeats >= min_repeats and repeats > best_repeats:
                 best_repeats = repeats
-                best_phrase = " ".join(phrase)
-            i = j if repeats > 1 else i + 1
+                best_phrase = " ".join(tokens[i + 1 - k : i + 1])
 
     return best_repeats >= min_repeats, best_phrase, best_repeats
 
@@ -67,9 +64,13 @@ def detect_hallucination(
         if length_ratio >= length_ratio_threshold:
             has_blowup = True
 
-    if audio_duration_sec is not None and audio_duration_sec >= 2.0:
-        if len(hyp_tokens) / audio_duration_sec >= max_tokens_per_sec and len(hyp_tokens) >= min_blowup_tokens:
-            has_blowup = True
+    if (
+        audio_duration_sec is not None
+        and audio_duration_sec >= 2.0
+        and len(hyp_tokens) / audio_duration_sec >= max_tokens_per_sec
+        and len(hyp_tokens) >= min_blowup_tokens
+    ):
+        has_blowup = True
 
     return HallucinationResult(
         is_hallucination=has_loop or has_blowup,

@@ -79,6 +79,67 @@ polyglot-asr compare --pred-a outputs/exp0_baseline/predictions/base.jsonl --pre
 polyglot-asr merge-reports outputs/*/eval_summary.json -o docs/results.md
 ```
 
+### 4. Inspect code-switch errors
+
+Use the JSONL files written by the evaluation runner. Each line needs string fields `reference` and `hypothesis`. Optional fields are `id` or `index`, and `duration` in seconds.
+
+```bash
+A=outputs/exp0_baseline/predictions/whisper-large-v3-turbo-zero-shot__ascend_test.jsonl
+B=outputs/exp2_whisper_lora_all/eval/predictions/exp2_whisper_lora_all__ascend_test.jsonl
+polyglot-asr analyze --predictions "$A" -o outputs/baseline-analysis
+polyglot-asr dashboard --pred-a "$A" --pred-b "$B" --top-k 10 --bootstrap 1000 --seed 42 -o outputs/analysis
+```
+
+Both commands write `error_analysis.md` and `error_analysis.json`. The second also writes `dashboard.html`. Open it directly to search raw text and filter normalized alignments by error tag, reference switch count, or change in MER. No server or external assets are needed. Either command accepts one or two runs. Two runs are matched by unique ID, then by index if IDs are absent, otherwise by row. References must match exactly after pairing.
+
+- The aligner follows MER normalization and tokenization. Install `opencc-python-reimplemented` for Traditional-to-Simplified conversion or pass `--no-t2s` to disable it. Reports record whether OpenCC ran. Use `--keep-case` and `--keep-punct` on `score`, `compare`, `analyze` or `dashboard` to match the runner’s normalization settings. MER still counts CJK characters and Latin words or numbers. Punctuation is retained for CER and WER.
+- A boundary edit touches either reference token beside a script change or inserts into the gap. English tags cover Latin words and numbers. A Latin-to-Han/Kana substitution is a possible transliteration, not proof of one. Tags may overlap. Each edit contributes once to MER. Edit rates divide by all reference tokens. Hallucination, repetition, length blowup and dropped-output rates divide by utterances.
+- Buckets with 0, 1–2 and 3+ reference switches use corpus MER. Paired reports give the bootstrap interval and two-sided p-value. Draws without reference tokens are excluded from both estimates. JSON records `valid_bootstrap_draws`. Negative B − A means improvement. The Markdown ranks utterance changes with inline edits. JSON `improved` and `regressed` contain zero-based offsets into `utterances`, which holds both alignments.
+
+### 5. Verify exports and benchmark local inference
+
+Run a synthetic smoke test with the base install. It uses a built-in one-second fixture, fixed transcripts and synthetic timings. No model is loaded.
+
+```bash
+polyglot-asr benchmark-edge --mock -o outputs/edge-smoke
+```
+
+For real measurements use local Whisper exports. The merge step needs the training dependencies. For example, install `pip install -e ".[train,export]"` for CT2. The dry run lists missing dependencies and exits nonzero when any are missing. Verification checks nonempty artifacts and reports logical bytes.
+
+```bash
+python scripts/run_export.py --dry-run --ct2-dir exports/ct2-int8
+python scripts/run_export.py --verify-only --ct2-dir exports/ct2-int8
+polyglot-asr benchmark-edge --config faster-whisper:int8:exports/ct2-int8 \
+  --device cpu --hardware "Local CPU" --audio data/01.wav data/02.wav --ref data/refs.txt --repeats 3
+```
+
+Use separate directories for the adapter, merged model and each export. Nested paths are rejected. Nonempty outputs require `--force` or `--overwrite`. CT2 deletes the entire selected output directory when forced. With `--verify-only`, add `--mlx-precision float16` or `--mlx-quantize` to check quantization metadata.
+
+PiSSA training saves the initial factors in `pissa_initial` next to the checkpoints. Keep them for resume and conversion. Export the converted LoRA in `best_adapter`. Raw PiSSA checkpoints require the original factors and PEFT’s `path_initial_model_for_weight_conversion`.
+
+Repeat `--config BACKEND:PRECISION:PATH` to compare configurations. Use a separate export directory per stored precision. CT2 accepts `int8`, `int8_float16` and `float16` as runtime compute types where supported by the device. MLX accepts `float16` and `4-bit`. For MLX export, install `.[train,mlx]` and supply `--mlx-dir` and `--mlx-converter` pointing to the local [mlx-examples Whisper converter](https://raw.githubusercontent.com/ml-explore/mlx-examples/main/whisper/convert.py). Add `--mlx-quantize` for 4-bit. The packaged inference library does not include that script.
+
+```bash
+python scripts/run_benchmark_edge.py --config mlx-whisper:float16:exports/mlx-fp16 \
+  --config mlx-whisper:4-bit:exports/mlx-4bit --hardware "Apple Silicon Mac" \
+  --audio data/01.wav data/02.wav --ref data/refs.txt -o outputs/edge
+```
+
+Each real configuration runs in a fresh process. Cold load includes backend import and model initialization. An untimed pass scores each clip at temperature zero before latency repeats begin. JSON records the decoding parameters and whether all repeats match those transcripts in `output_consistent`. Warm seconds sum the mean inference time for each clip, excluding file decoding. RTF divides that sum by total audio seconds. Peak RSS measures the whole worker on macOS/Linux and excludes separate device memory. Disk and memory use decimal MB.
+
+The optional UTF-8 reference file has one line per clip in argument order. Deltas use the first configuration as baseline and are in percentage points. `benchmark_edge.json` includes transcripts and exact sizes. `benchmark_edge.md` includes the Stage 5 table plus timing and accuracy details. Use `--dataset-label ASCEND` only for the corresponding test split. By default the column reads `MER ↓`. The command leaves the verified results file untouched.
+
+### 6. Record or upload a clip
+
+```bash
+polyglot-asr live --mock --model-b B
+# After stopping the preview, run either local backend
+polyglot-asr live --backend faster-whisper --model exports/base-ct2 --model-b exports/ct2-int8 --device cpu
+polyglot-asr live --backend mlx-whisper --model exports/mlx-fp16 --model-b exports/mlx-4bit --precision-b 4-bit
+```
+
+Open the loopback address printed by the command. Record, then stop to transcribe, or choose a WAV, MP3, M4A or FLAC file. Microphone clips and PCM16 WAV work with the base install. Compressed files require PyAV (`pip install av`, included with the edge backends). The server accepts up to 32 MiB and ten minutes of audio per request, with a 30-second read deadline. Uploads and health checks run concurrently while inference runs one request at a time. Audio stays in memory and is split near quiet windows for long clips. The page shows separate inference latency, RTF and highlighted tokens per model. Omit `--model-b` for a single run. Stop the server with Ctrl+C.
+
 ---
 
 ## Repository Layout
@@ -91,6 +152,7 @@ polyglot-asr-lora/
 │   ├── data/                    # HF dataset loaders, 15% replay mixer, Seq2Seq collator
 │   ├── train/                   # Whisper PEFT (LoRA/DoRA/PiSSA) & Qwen3-ASR LoRA trainers
 │   ├── eval/                    # Unified evaluation runner & Markdown report generator
+│   ├── demo/                    # Loopback microphone and upload demo
 │   ├── export/                  # PEFT merge -> CTranslate2 & MLX converter + RTF benchmarker
 │   └── cli.py                   # Local `polyglot-asr` CLI
 ├── scripts/                     # Thin CLI wrappers invoked from Colab or terminal
