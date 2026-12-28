@@ -151,3 +151,64 @@ def test_runner_round_trips_duration_at_blowup_threshold(tmp_path, monkeypatch):
     flags = analyze_predictions(rows)["utterances"][0]["A"]["flags"]
     assert "length_blowup" not in flags
     assert summary["results"]["mock"]["test"]["hallucination_rate"] == 0
+
+
+def test_qwen3_eval_dataset_mixes_validation_replay_sources(monkeypatch):
+    import sys
+    import types
+
+    from polyglot_asr.train import qwen3_asr_lora
+
+    calls = []
+
+    def fake_load(dataset_name, split="validation", max_samples=None, **kwargs):
+        calls.append((dataset_name, split, max_samples))
+        n = max_samples or 4
+        return [{"text": f"{dataset_name}_{i}", "source": dataset_name} for i in range(n)]
+
+    fake_datasets_mod = types.SimpleNamespace(
+        concatenate_datasets=lambda parts: [row for part in parts for row in part]
+    )
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+    monkeypatch.setattr(qwen3_asr_lora, "load_asr_split", fake_load)
+
+    data_cfg = {
+        "eval_dataset": "ascend",
+        "eval_split": "validation",
+        "max_eval_samples": 10,
+        "eval_replay_sources": [
+            {"dataset": "fleurs_zh", "split": "validation", "max_samples": 3},
+            {"dataset": "fleurs_ja", "split": "validation", "max_samples": 3},
+        ],
+    }
+
+    ds = qwen3_asr_lora._load_qwen3_eval_dataset(data_cfg, seed=42, smoke_test=False)
+    assert len(ds) == 16
+    assert calls == [
+        ("ascend", "validation", 10),
+        ("fleurs_zh", "validation", 3),
+        ("fleurs_ja", "validation", 3),
+    ]
+
+    calls.clear()
+    ds_smoke = qwen3_asr_lora._load_qwen3_eval_dataset(data_cfg, seed=42, smoke_test=True)
+    assert len(ds_smoke) == 32 + 8 + 8
+    assert calls == [
+        ("ascend", "validation", 32),
+        ("fleurs_zh", "validation", 8),
+        ("fleurs_ja", "validation", 8),
+    ]
+
+
+def test_exp5b_regularized_config_uses_validation_only_and_early_stopping():
+    from polyglot_asr.config import load_yaml
+
+    root = Path(__file__).resolve().parents[1]
+    cfg = load_yaml(root / "configs" / "exp5b_qwen3_asr_lora_reg.yaml")
+    assert cfg["peft"]["r"] == 16
+    assert cfg["data"]["replay_ratio"] == pytest.approx(0.25)
+    assert cfg["training"]["learning_rate"] == pytest.approx(2e-5)
+    assert cfg["training"]["load_best_model_at_end"] is True
+    assert cfg["training"]["early_stopping_patience"] == 3
+    for src in cfg["data"]["eval_replay_sources"]:
+        assert src["split"] == "validation"

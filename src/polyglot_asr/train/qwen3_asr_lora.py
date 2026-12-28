@@ -190,6 +190,44 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
     )
 
 
+def _load_qwen3_eval_dataset(
+    data_cfg: dict[str, Any],
+    seed: int,
+    smoke_test: bool = False,
+    datasets_cfg: dict[str, Any] | None = None,
+):
+    """Load validation split, optionally mixing monolingual validation slices for Pareto model selection."""
+    primary_eval = load_asr_split(
+        dataset_name=data_cfg.get("eval_dataset", "ascend"),
+        split=data_cfg.get("eval_split", "validation"),
+        max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
+        seed=seed,
+        datasets_cfg=datasets_cfg,
+    )
+    replay_specs = data_cfg.get("eval_replay_sources") or []
+    if not replay_specs:
+        return primary_eval
+
+    from datasets import concatenate_datasets
+
+    parts = [primary_eval]
+    for spec in replay_specs:
+        max_n = 8 if smoke_test else spec.get("max_samples")
+        ds = load_asr_split(
+            dataset_name=spec["dataset"],
+            split=spec.get("split", "validation"),
+            max_samples=max_n,
+            seed=seed,
+            optional=bool(spec.get("optional", True)),
+            datasets_cfg=datasets_cfg,
+        )
+        if ds is not None and len(ds) > 0:
+            logger.info("Loaded eval replay source '%s': %d samples", spec["dataset"], len(ds))
+            parts.append(ds)
+
+    return concatenate_datasets(parts) if len(parts) > 1 else primary_eval
+
+
 def prepare_qwen3_manifests(
     cfg: dict[str, Any],
     smoke_test: bool = False,
@@ -209,11 +247,10 @@ def prepare_qwen3_manifests(
         smoke_test_samples=64 if smoke_test else None,
         datasets_cfg=ds_cfg,
     )
-    eval_ds = load_asr_split(
-        dataset_name=data_cfg.get("eval_dataset", "ascend"),
-        split=data_cfg.get("eval_split", "validation"),
-        max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
+    eval_ds = _load_qwen3_eval_dataset(
+        data_cfg,
         seed=seed,
+        smoke_test=smoke_test,
         datasets_cfg=ds_cfg,
     )
 
@@ -296,11 +333,10 @@ def train_qwen3_asr_lora(
         smoke_test_samples=64 if smoke_test else None,
         datasets_cfg=ds_cfg,
     )
-    eval_ds = load_asr_split(
-        dataset_name=data_cfg.get("eval_dataset", "ascend"),
-        split=data_cfg.get("eval_split", "validation"),
-        max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
+    eval_ds = _load_qwen3_eval_dataset(
+        data_cfg,
         seed=seed,
+        smoke_test=smoke_test,
         datasets_cfg=ds_cfg,
     )
 
@@ -311,6 +347,12 @@ def train_qwen3_asr_lora(
         train_bs = min(train_bs, 2)
         eval_bs = min(eval_bs, 4)
         grad_acc = 2
+
+    load_best = bool(train_cfg.get("load_best_model_at_end", True))
+    eval_steps = 5 if smoke_test else int(train_cfg.get("eval_steps", 200))
+    save_steps = 5 if smoke_test else int(train_cfg.get("save_steps", eval_steps))
+    if load_best and save_steps % eval_steps != 0:
+        save_steps = eval_steps
 
     training_args = TrainingArguments(
         output_dir=str(output_dir),
@@ -328,15 +370,26 @@ def train_qwen3_asr_lora(
         gradient_checkpointing=use_grad_ckpt,
         gradient_checkpointing_kwargs={"use_reentrant": False} if use_grad_ckpt else None,
         eval_strategy="steps",
-        eval_steps=5 if smoke_test else int(train_cfg.get("eval_steps", 200)),
+        eval_steps=eval_steps,
         save_strategy="steps",
-        save_steps=5 if smoke_test else int(train_cfg.get("save_steps", 200)),
+        save_steps=save_steps,
         logging_steps=2 if smoke_test else int(train_cfg.get("logging_steps", 25)),
         save_total_limit=int(train_cfg.get("save_total_limit", 2)),
+        load_best_model_at_end=load_best,
+        metric_for_best_model="eval_loss" if load_best else None,
+        greater_is_better=False if load_best else None,
+        label_names=["labels"],
         remove_unused_columns=False,
         report_to=train_cfg.get("report_to", "tensorboard"),
         seed=seed,
     )
+
+    callbacks = []
+    patience = train_cfg.get("early_stopping_patience")
+    if patience is not None and not smoke_test and load_best:
+        from transformers import EarlyStoppingCallback
+
+        callbacks.append(EarlyStoppingCallback(early_stopping_patience=int(patience)))
 
     trainer = Trainer(
         model=train_module,
@@ -344,11 +397,12 @@ def train_qwen3_asr_lora(
         train_dataset=train_ds,
         eval_dataset=eval_ds,
         data_collator=Qwen3ASRLoRACollator(processor=processor),
+        callbacks=callbacks,
     )
 
     train_result = trainer.train(resume_from_checkpoint=resume_from_checkpoint)
     adapter_dir = output_dir / "best_adapter"
-    train_module.save_pretrained(adapter_dir)
+    trainer.model.save_pretrained(adapter_dir)
     if hasattr(processor, "save_pretrained"):
         processor.save_pretrained(adapter_dir)
 
@@ -358,11 +412,19 @@ def train_qwen3_asr_lora(
         "peft_target": peft_target_name,
         "train_runtime_sec": round(train_result.metrics.get("train_runtime", 0.0), 2),
         "train_loss": train_result.metrics.get("train_loss"),
+        "best_model_checkpoint": trainer.state.best_model_checkpoint,
+        "best_metric_eval_loss": trainer.state.best_metric,
         "adapter_dir": str(adapter_dir),
     }
     (output_dir / "train_summary.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    logger.info("Saved Qwen3-ASR LoRA adapter (%s) to %s", peft_target_name, adapter_dir)
+    logger.info(
+        "Saved Qwen3-ASR LoRA adapter (%s) to %s (best_eval_loss=%s, ckpt=%s)",
+        peft_target_name,
+        adapter_dir,
+        trainer.state.best_metric,
+        trainer.state.best_model_checkpoint,
+    )
     return adapter_dir
