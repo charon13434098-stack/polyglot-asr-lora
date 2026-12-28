@@ -45,7 +45,9 @@ datasets:
     config: "cmn_hans_cn"
     description: "FLEURS Mandarin Chinese monolingual regression & replay set"
     role: "monolingual_zh"
-    text_column: "transcription"
+    # IMPORTANT: Use raw_transcription (natural continuous Chinese with punctuation), NOT `transcription`,
+    # which inserts spaces between every Chinese character (98.3% of utterances) and shatters BPE LM priors.
+    text_column: "raw_transcription"
     audio_column: "audio"
     splits:
       train: "train"
@@ -59,7 +61,8 @@ datasets:
     config: "ja_jp"
     description: "FLEURS Japanese monolingual regression & replay set"
     role: "monolingual_ja"
-    text_column: "transcription"
+    # Use raw_transcription to preserve natural Japanese punctuation instead of space-delimited normalization
+    text_column: "raw_transcription"
     audio_column: "audio"
     splits:
       train: "train"
@@ -73,7 +76,8 @@ datasets:
     config: "en_us"
     description: "FLEURS English monolingual regression & replay set"
     role: "monolingual_en"
-    text_column: "transcription"
+    # Use raw_transcription to preserve natural casing & punctuation during SFT/LoRA replay
+    text_column: "raw_transcription"
     audio_column: "audio"
     splits:
       train: "train"

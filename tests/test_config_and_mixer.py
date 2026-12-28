@@ -21,6 +21,9 @@ def test_all_yaml_configs_load_cleanly():
     for required in ("ascend", "switchlingua_jpn", "fleurs_zh", "fleurs_ja", "fleurs_en"):
         assert required in ds_cfg["datasets"]
     assert ds_cfg["datasets"]["fleurs_zh"]["config"] == "cmn_hans_cn"
+    # Guard against FLEURS `transcription` character-spacing bug that shatters CJK BPE priors
+    for fleurs_key in ("fleurs_zh", "fleurs_ja", "fleurs_en"):
+        assert ds_cfg["datasets"][fleurs_key]["text_column"] == "raw_transcription"
 
 
 def test_apply_overrides_nested_types():
