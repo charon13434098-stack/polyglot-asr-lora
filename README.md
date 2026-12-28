@@ -5,7 +5,7 @@
 **Code-Switching Multilingual Speech Recognition (`ZH` · `JP` · `EN`) Optimization & Edge Deployment**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-99%20passed-brightgreen)](#quick-start)
+[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen)](#quick-start)
 [![Ruff](https://img.shields.io/badge/lint-ruff%20clean-261230)](#quick-start)
 [![Edge Backends](https://img.shields.io/badge/edge-Apple%20MLX%20%7C%20CTranslate2-000000)](#5-export--local-edge-benchmark)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -35,16 +35,18 @@ Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / E
 | `whisper-large-v3-turbo` | Zero-shot (809M) | — | 20.07% | 18.17% / 43.48% | **8.56%** | 6.10% | 4.76% | baseline (`RTF 0.0273`) |
 | `qwen3-asr-0.6b` | Zero-shot (600M) | — | 11.34% | 9.64% / 26.39% | **7.55%** | 9.00% | 4.77% | baseline (`RTF 0.0381`) |
 | `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 12.00% / 22.32% | 11.53% | 5.41% | 7.30% | **-34.81% rel** ($p = 0.006$) |
-| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | **4.64%** | **4.74%** | **-45.34% rel** ($p < 0.001$) |
+| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | 4.64% | 4.74% | **-45.34% rel** ($p < 0.001$) |
+| `exp2_whisper_lora_all-ct2-int8` | Merged `exp2` → CT2 `int8` (782 MB) | 15% | 10.84% | — | 10.05% | **4.52%** | **4.65%** | **-0.13% vs. HF** (lossless INT8) |
 | `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`) | 15% | 11.02% | 9.77% / 21.44% | 9.93% | 4.68% | 5.00% | **-45.08% rel** ($p < 0.001$); vs. `exp2` $p = 0.806$ (n.s.) |
-| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`thinker`) | 20% | **10.01%** | **8.12%** / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p < 0.001$) |
+| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`thinker`, `r=32`, `lr=1e-4`) | 20% | 10.01% | 8.12% / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p < 0.001$) |
+| `exp5b_qwen3_asr_lora_reg` | Qwen3-ASR LoRA (`thinker`, `r=16`, `lr=2e-5`) | 25% | **9.83%** | **7.85%** / 22.92% | 21.12% | 13.16% | — | **-13.31% rel** ($p < 0.001$); vs. `exp5` $p = 0.42$ (n.s.) |
 
 ### Key Verified Findings
-1. **Embedded English rescued on Whisper (-51.2% relative)**: All-linear LoRA + 15% replay (`exp2`) slashed Whisper's embedded English bottleneck from **43.48% → 21.21%** and overall `ASCEND MER` from **20.07% → 10.97%** (**-45.34% rel**, $p < 0.001$), surpassing zero-shot `Qwen3-ASR-0.6B` (`11.34%`) while preserving Japanese (`4.64%`) and English (`4.74%`).
+1. **Embedded English rescued on Whisper (-51.2% relative)**: All-linear LoRA + 15% replay (`exp2`) slashed Whisper's embedded English bottleneck from **43.48% → 21.21%** and overall `ASCEND MER` from **20.07% → 10.97%** (**-45.34% rel**, $p < 0.001$), surpassing zero-shot `Qwen3-ASR-0.6B` (`11.34%`) while preserving Japanese (`4.64%`) and English (`4.74%`). Exporting to **CTranslate2 `int8` (`782 MB`, >50% smaller than 1.6 GB HF FP16)** proved completely lossless, reaching **10.84% ASCEND MER** and `10.05% / 4.52% / 4.65%` on FLEURS ZH/JA/EN.
 2. **DoRA adds training cost without significant accuracy gain (`exp3` vs. `exp2`)**: Under identical all-linear scope and 15% replay, DoRA (`11.02%`) showed no statistically significant difference from standard LoRA (`10.97%`, +0.05%, paired bootstrap $p = 0.806$). Moreover, PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) every micro-batch (16× overhead with `gradient_checkpointing=True` + `grad_acc=8`, >29 s/step on L4; disabling checkpointing on A100 `batch=8×4` restores `4.79 s/step`). Standard all-linear LoRA (`exp2`) is therefore the clear Whisper champion.
-3. **Cross-architecture divergence in replay resistance (`exp2` vs. `exp5`)**: `exp5_qwen3_asr_lora` reached the lowest code-switching MER (**10.01%**), but even with **20% replay**, tuning the generative `thinker` at `lr=1e-4` (3 epochs, no early stopping) caused notable monolingual drift on `FLEURS-ZH` (`7.55% → 16.72%`) and `FLEURS-JA` (`9.00% → 11.62%`). Whisper's encoder–decoder `exp2` with **15% replay** fully protected JA/EN and bounded ZH shift (`10.17%`).
+3. **Cross-architecture forgetting persists on Qwen3-ASR even with regularization (`exp5` → `exp5b`)**: `exp5b` (`lr=2e-5`, `r=16`, `25%` replay, joint validation) broke 10% on code-switching (**9.83% ASCEND MER**, -13.31% rel vs. Qwen baseline, $p < 0.001$), yet `FLEURS-ZH` (`16.72% → 21.12%`) and `FLEURS-JA` (`11.62% → 13.16%`) regressed even further—ruling out naive learning-rate overfitting and motivating prediction-level diagnostics (`polyglot-asr analyze`).
 
-*(Stage 5 post-merge `exp2` edge benchmarks are tracked in [`docs/results.md`](docs/results.md). Local Apple M1 hardware smoke tests on `faster-whisper` INT8 vs. `mlx-whisper` FP16 are verified end-to-end.)*
+*(Apple M1 local `faster-whisper` vs. `mlx-whisper` benchmarks on post-merge `exp2` are tracked in [`docs/results.md`](docs/results.md).)*
 
 ---
 
