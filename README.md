@@ -36,14 +36,15 @@ Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / E
 | `qwen3-asr-0.6b` | Zero-shot (600M) | — | 11.34% | 9.64% / 26.39% | **7.55%** | 9.00% | 4.77% | baseline (`RTF 0.0381`) |
 | `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 12.00% / 22.32% | 11.53% | 5.41% | 7.30% | **-34.81% rel** ($p = 0.006$) |
 | `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | **4.64%** | **4.74%** | **-45.34% rel** ($p < 0.001$) |
+| `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`) | 15% | 11.02% | 9.77% / 21.44% | 9.93% | 4.68% | 5.00% | **-45.08% rel** ($p < 0.001$); vs. `exp2` $p = 0.806$ (n.s.) |
 | `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`thinker`) | 20% | **10.01%** | **8.12%** / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p < 0.001$) |
 
 ### Key Verified Findings
 1. **Embedded English rescued on Whisper (-51.2% relative)**: All-linear LoRA + 15% replay (`exp2`) slashed Whisper's embedded English bottleneck from **43.48% → 21.21%** and overall `ASCEND MER` from **20.07% → 10.97%** (**-45.34% rel**, $p < 0.001$), surpassing zero-shot `Qwen3-ASR-0.6B` (`11.34%`) while preserving Japanese (`4.64%`) and English (`4.74%`).
-2. **Cross-architecture divergence in replay resistance (`exp2` vs. `exp5`)**: `exp5_qwen3_asr_lora` reached the lowest code-switching MER (**10.01%**), but even with **20% replay**, tuning the generative `thinker` caused notable monolingual drift on `FLEURS-ZH` (`7.55% → 16.72%`) and `FLEURS-JA` (`9.00% → 11.62%`). Whisper's encoder–decoder `exp2` with **15% replay** fully protected JA/EN and bounded ZH shift (`10.17%`).
-3. **DoRA engineering insight**: PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) on every micro-batch; pairing `gradient_checkpointing=True` with `grad_acc=8` across `fc1/fc2` multiplies overhead to 16× per step (>29 s/step on L4 vs. 4.4 s/step for LoRA). Disable gradient checkpointing and lower `grad_acc` for practical DoRA speed.
+2. **DoRA adds training cost without significant accuracy gain (`exp3` vs. `exp2`)**: Under identical all-linear scope and 15% replay, DoRA (`11.02%`) showed no statistically significant difference from standard LoRA (`10.97%`, +0.05%, paired bootstrap $p = 0.806$). Moreover, PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) every micro-batch (16× overhead with `gradient_checkpointing=True` + `grad_acc=8`, >29 s/step on L4; disabling checkpointing on A100 `batch=8×4` restores `4.79 s/step`). Standard all-linear LoRA (`exp2`) is therefore the clear Whisper champion.
+3. **Cross-architecture divergence in replay resistance (`exp2` vs. `exp5`)**: `exp5_qwen3_asr_lora` reached the lowest code-switching MER (**10.01%**), but even with **20% replay**, tuning the generative `thinker` at `lr=1e-4` (3 epochs, no early stopping) caused notable monolingual drift on `FLEURS-ZH` (`7.55% → 16.72%`) and `FLEURS-JA` (`9.00% → 11.62%`). Whisper's encoder–decoder `exp2` with **15% replay** fully protected JA/EN and bounded ZH shift (`10.17%`).
 
-*(Stage 3 Whisper DoRA/PiSSA ablations and Stage 5 post-merge `exp2` edge benchmarks are tracked in [`docs/results.md`](docs/results.md). Local Apple M1 hardware smoke tests on `faster-whisper` INT8 vs. `mlx-whisper` FP16 are verified end-to-end.)*
+*(Stage 5 post-merge `exp2` edge benchmarks are tracked in [`docs/results.md`](docs/results.md). Local Apple M1 hardware smoke tests on `faster-whisper` INT8 vs. `mlx-whisper` FP16 are verified end-to-end.)*
 
 ---
 
