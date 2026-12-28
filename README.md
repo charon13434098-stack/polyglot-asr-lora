@@ -46,7 +46,17 @@ Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / E
 2. **DoRA adds training cost without significant accuracy gain (`exp3` vs. `exp2`)**: Under identical all-linear scope and 15% replay, DoRA (`11.02%`) showed no statistically significant difference from standard LoRA (`10.97%`, +0.05%, paired bootstrap $p = 0.806$). Moreover, PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) every micro-batch (16× overhead with `gradient_checkpointing=True` + `grad_acc=8`, >29 s/step on L4; disabling checkpointing on A100 `batch=8×4` restores `4.79 s/step`). Standard all-linear LoRA (`exp2`) is therefore the clear Whisper champion.
 3. **Cross-architecture forgetting persists on Qwen3-ASR even with regularization (`exp5` → `exp5b`)**: `exp5b` (`lr=2e-5`, `r=16`, `25%` replay, joint validation) broke 10% on code-switching (**9.83% ASCEND MER**, -13.31% rel vs. Qwen baseline, $p < 0.001$), yet `FLEURS-ZH` (`16.72% → 21.12%`) and `FLEURS-JA` (`11.62% → 13.16%`) regressed even further—ruling out naive learning-rate overfitting and motivating prediction-level diagnostics (`polyglot-asr analyze`).
 
-*(Apple M1 local `faster-whisper` vs. `mlx-whisper` benchmarks on post-merge `exp2` are tracked in [`docs/results.md`](docs/results.md).)*
+### Apple M1 Local Edge Benchmark (Post-Merge `exp2_whisper_lora_all`)
+
+Measured locally on **Apple M1** (`polyglot-asr benchmark-edge`, isolated per-engine processes, `n=30` real `CAiRE/ASCEND` test utterances, `83.4s` audio):
+
+| Export Format | Hardware | Precision | Disk Size (MB) | Cold Load (s) | Peak RSS (MB) | ASCEND-30 MER ↓ | RTF ↓ |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `faster-whisper` (CT2) | Apple M1 CPU (`beam=5`) | `int8` | 819.1 | **0.49** | 1,454.6 | **10.89%** | 2.636 |
+| `mlx-whisper` | Apple M1 Metal (`greedy`) | `float16` | 1,614.0 | 1.98 | 1,238.9 | 13.20% | **1.001** |
+| `mlx-whisper` | Apple M1 Metal (`greedy`) | `4-bit` | **463.5** | 1.18 | **704.6** | 13.53% | 1.067 |
+
+* `mlx-whisper` Metal runs **2.63× faster** than CT2 CPU on Apple M1; `mlx-whisper 4-bit` cuts disk by **71.3%** (`463.5 MB`) and Peak RSS by **43.1%** (`704.6 MB`) with **no significant MER loss** vs. MLX FP16 ($p = 0.796$). Full breakdown in [`docs/results.md`](docs/results.md).
 
 ---
 
@@ -203,7 +213,7 @@ polyglot-asr-lora/
 ├── configs/                     # Reproducible YAML specs for datasets & Exp 0–5
 ├── docs/
 │   ├── experiment_plan.md       # Colab execution playbook & CU budget
-│   └── results.md               # Verified Stage 1–4 ablation tables & Stage 5 template
+│   └── results.md               # Verified Stage 1–5 ablation & Apple M1 edge benchmark tables
 ├── notebooks/                   # Colab runners (01 baseline, 02 train, 03 export)
 ├── scripts/                     # CLI wrappers (run_eval, run_train_*, run_export, run_benchmark_edge)
 ├── src/polyglot_asr/
@@ -214,7 +224,7 @@ polyglot-asr-lora/
 │   ├── export/                  # Safe PEFT merge/CT2/MLX converter, edge runtime & isolated benchmarker
 │   ├── demo/                    # Loopback microphone/upload A/B live transcription server
 │   └── cli.py                   # `polyglot-asr` CLI entry point
-└── tests/                       # 99 unit, spectral, concurrency & safety tests (pytest + ruff)
+└── tests/                       # 101 unit, spectral, concurrency & safety tests (pytest + ruff)
 ```
 
 ---
