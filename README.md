@@ -28,6 +28,10 @@ A reproducible research & engineering repository for optimizing **Chinese–Engl
 
 ## Verified Results at a Glance
 
+<p align="center">
+  <img src="docs/assets/ablation_overview.png" alt="Cross-Architecture Ablation and FLEURS Root-Cause Forensics" width="100%" />
+</p>
+
 Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / EN ($n = 350$ each) under unified NFKC + OpenCC `t2s` normalization ([`docs/results.md`](docs/results.md)):
 
 | Model / Experiment | Method / Scope | Replay | ASCEND MER ↓ | ASCEND CJK / EN ↓ | FLEURS-ZH CER ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER ↓ | Bootstrap vs. Base |
@@ -48,6 +52,10 @@ Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / E
 3. **Closed-loop root-cause fix on Qwen3-ASR (`exp5` → `exp5b` → `exp5c`)**: When `exp5b` (`lr=2e-5`, `r=16`, `25%` replay) broke 10% on code-switching (`9.83%`) yet regressed *further* on `FLEURS-ZH` (`16.72% → 21.12%`), prediction forensics pinpointed a concrete data-schema pitfall: `google/fleurs` (`cmn_hans_cn`) puts space-delimited single characters in `transcription` (**98.3%** of utterances), causing Qwen3-ASR's BPE LLM `thinker` to emit space-separated Chinese on **98.6%** of `fleurs_zh_test` outputs—shattering Chinese BPE tokens (`S = 1,738`) and triggering mid-UTF-8 truncation (`` on 8 clips). Switching *only* to `raw_transcription` (`exp5c`) produced a clean turnaround across all four suites: **9.75% ASCEND MER** (-14.01% rel vs. base, $p < 0.001$; vs. `exp5b` $p = 0.608$ n.s.), **6.28% FLEURS-ZH** (-14.84 pp), **8.05% FLEURS-JA** (-5.11 pp), and **4.47% FLEURS-EN**—beating the zero-shot baseline on every single benchmark.
 
 ### Apple M1 Local Edge Benchmark (Post-Merge `exp2_whisper_lora_all`)
+
+<p align="center">
+  <img src="docs/assets/edge_m1_benchmark.png" alt="Apple M1 Local Edge Deployment Benchmark" width="100%" />
+</p>
 
 Measured locally on **Apple M1** (`polyglot-asr benchmark-edge`, isolated per-engine processes, `n=30` real `CAiRE/ASCEND` test utterances, `83.4s` audio):
 
