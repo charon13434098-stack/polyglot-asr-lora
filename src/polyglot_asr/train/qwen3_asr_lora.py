@@ -118,12 +118,16 @@ class Qwen3ASRLoRACollator:
                     start_pos = 0
                 labels[idx, start_pos : start_pos + prompt_len] = -100
 
-        valid_tokens = int((labels != -100).sum().item())
-        if valid_tokens == 0:
+        # Validate every individual sample in the batch has supervised target tokens (not only batch sum)
+        per_sample_valid = [int((labels[idx] != -100).sum().item()) for idx in range(labels.shape[0])]
+        zero_indices = [idx for idx, cnt in enumerate(per_sample_valid) if cnt == 0]
+        if zero_indices:
+            first_bad = zero_indices[0]
             raise RuntimeError(
-                f"Qwen3ASRLoRACollator produced 0 supervised label tokens! "
-                f"prompt_str={prompts[0]!r}, full_str={full_texts[0]!r}"
+                f"Qwen3ASRLoRACollator produced 0 supervised label tokens for sample(s) {zero_indices}! "
+                f"prompt_str={prompts[first_bad]!r}, full_str={full_texts[first_bad]!r}"
             )
+        valid_tokens = sum(per_sample_valid)
 
         if not self._logged_first_batch:
             self._logged_first_batch = True
@@ -196,7 +200,7 @@ def _load_qwen3_eval_dataset(
     smoke_test: bool = False,
     datasets_cfg: dict[str, Any] | None = None,
 ):
-    """Load validation split, optionally mixing monolingual validation slices for Pareto model selection."""
+    """Load validation split, optionally mixing monolingual validation slices for joint eval_loss selection."""
     primary_eval = load_asr_split(
         dataset_name=data_cfg.get("eval_dataset", "ascend"),
         split=data_cfg.get("eval_split", "validation"),

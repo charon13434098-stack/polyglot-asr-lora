@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import logging
 import time
@@ -273,6 +274,60 @@ def _create_backend(model_cfg: dict[str, Any]):
     raise ValueError(f"Unsupported backend: {backend!r}")
 
 
+def _compute_run_fingerprint(
+    model_cfg: dict[str, Any],
+    suite: dict[str, Any],
+    norm_cfg: dict[str, Any],
+    ds_cfg: dict[str, Any],
+    max_samples_override: int | None,
+) -> str:
+    """Hash all evaluation-affecting settings so auto-resume never reuses stale cache across config changes."""
+    ds_entry = (ds_cfg.get("datasets") or {}).get(suite["dataset"], {})
+    payload = {
+        "model": {
+            "backend": model_cfg.get("backend", "whisper_hf"),
+            "model_id": model_cfg.get("model_id"),
+            "adapter_path": model_cfg.get("adapter_path"),
+            "dtype": model_cfg.get("dtype"),
+            "language": model_cfg.get("language"),
+            "beam_size": model_cfg.get("beam_size"),
+            "compute_type": model_cfg.get("compute_type"),
+            "vad_filter": model_cfg.get("vad_filter"),
+            "max_new_tokens": model_cfg.get("max_new_tokens"),
+        },
+        "suite": {
+            "name": suite["name"],
+            "dataset": suite["dataset"],
+            "split": suite.get("split", "test"),
+            "max_samples": max_samples_override or suite.get("max_samples") or ds_entry.get("max_eval_samples"),
+            "text_column": ds_entry.get("text_column"),
+            "hf_id": ds_entry.get("hf_id"),
+            "config": ds_entry.get("config"),
+            "min_duration_sec": ds_cfg.get("min_duration_sec", 0.5),
+            "max_duration_sec": ds_cfg.get("max_duration_sec", 30.0),
+        },
+        "normalizer": {
+            "convert_t2s": bool(norm_cfg.get("convert_t2s", True)),
+            "lowercase": bool(norm_cfg.get("lowercase", True)),
+            "strip_punctuation": bool(norm_cfg.get("strip_punctuation", True)),
+        },
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _can_reuse_cached_suite(
+    cached_entry: dict[str, Any] | None,
+    expected_fingerprint: str,
+    pred_file: Path | None,
+) -> bool:
+    if not isinstance(cached_entry, dict):
+        return False
+    if cached_entry.get("run_fingerprint") != expected_fingerprint:
+        return False
+    return pred_file is None or (pred_file.is_file() and pred_file.stat().st_size > 0)
+
+
 def _load_existing_results(output_dir: str | Path | None, resume: bool) -> dict[str, dict[str, Any]]:
     if not resume or not output_dir:
         return {}
@@ -296,7 +351,7 @@ def run_eval_config(
     datasets_cfg: dict[str, Any] | None = None,
     resume: bool = True,
 ) -> dict[str, Any]:
-    """Execute evaluation one model and one suite at a time with incremental saving and auto-resume."""
+    """Execute evaluation one model and one suite at a time with fingerprint-verified auto-resume."""
     ds_cfg = datasets_cfg or resolve_datasets_config()
     norm_cfg = cfg.get("normalizer", {})
     normalizer = TextNormalizer(
@@ -330,14 +385,29 @@ def run_eval_config(
         model_name = model_cfg["name"]
         results.setdefault(model_name, {})
 
-        pending_suites = [s for s in suites_cfg if s["name"] not in results[model_name]]
+        pending_suites: list[tuple[dict[str, Any], str]] = []
+        for s in suites_cfg:
+            suite_name = s["name"]
+            fp = _compute_run_fingerprint(model_cfg, s, norm_cfg, ds_cfg, max_samples_override)
+            safe_name = f"{model_name}__{suite_name}".replace("/", "_")
+            pred_file = (pred_dir / f"{safe_name}.jsonl") if pred_dir is not None else None
+            if resume and _can_reuse_cached_suite(results[model_name].get(suite_name), fp, pred_file):
+                continue
+            if suite_name in results[model_name]:
+                logger.info(
+                    "Invalidating stale cached result for '%s' [%s] (fingerprint or prediction mismatch).",
+                    model_name,
+                    suite_name,
+                )
+            pending_suites.append((s, fp))
+
         if not pending_suites:
-            logger.info("All suites already completed for '%s'; skipping.", model_name)
+            logger.info("All suites already completed with matching fingerprints for '%s'; skipping.", model_name)
             continue
 
         backend = _create_backend(model_cfg)
         try:
-            for suite in pending_suites:
+            for suite, run_fp in pending_suites:
                 suite_name = suite["name"]
                 ds = load_asr_split(
                     dataset_name=suite["dataset"],
@@ -354,6 +424,10 @@ def run_eval_config(
                     hyps, elapsed = backend.transcribe(ds, suite_name=suite_name)
                     refs = list(ds["text"])
                     durations = list(ds["duration"])
+                    try:
+                        sample_ids = list(ds["sample_id"])
+                    except (KeyError, TypeError, IndexError):
+                        sample_ids = [f"{suite['dataset']}:{suite.get('split', 'test')}:{i}" for i in range(len(refs))]
                 finally:
                     del ds
                     gc.collect()
@@ -365,16 +439,28 @@ def run_eval_config(
                     total_inference_sec=elapsed,
                     normalizer=normalizer,
                 )
-                results[model_name][suite_name] = metrics.to_dict()
+                suite_result = metrics.to_dict()
+                ds_entry = (ds_cfg.get("datasets") or {}).get(suite["dataset"], {})
+                suite_result["run_fingerprint"] = run_fp
+                suite_result["dataset"] = suite["dataset"]
+                suite_result["split"] = suite.get("split", "test")
+                suite_result["text_column"] = ds_entry.get("text_column")
+                results[model_name][suite_name] = suite_result
 
                 if pred_dir is not None:
                     safe_name = f"{model_name}__{suite_name}".replace("/", "_")
                     pred_file = pred_dir / f"{safe_name}.jsonl"
                     with pred_file.open("w", encoding="utf-8") as f:
-                        for idx, (r, h, d) in enumerate(zip(refs, hyps, durations)):
+                        for idx, (sid, r, h, d) in enumerate(zip(sample_ids, refs, hyps, durations)):
                             f.write(
                                 json.dumps(
-                                    {"index": idx, "reference": r, "hypothesis": h, "duration": float(d)},
+                                    {
+                                        "index": idx,
+                                        "sample_id": sid,
+                                        "reference": r,
+                                        "hypothesis": h,
+                                        "duration": float(d),
+                                    },
                                     ensure_ascii=False,
                                 )
                                 + "\n"

@@ -13,12 +13,12 @@ from polyglot_asr.metrics.hallucination import detect_hallucination
 from polyglot_asr.metrics.normalizer import TextNormalizer
 
 # Match either:
-# 1) A single CJK Han / Hiragana / Katakana / prolonged sound mark character
+# 1) A single CJK Han / Hiragana / Katakana / iteration mark (`々`) / prolonged sound mark character
 # 2) A contiguous Latin/numeric word (optionally with internal apostrophe like don't)
-_CJK_CHAR_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]$")
+_CJK_CHAR_RE = re.compile(r"^[\u3005\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]$")
 _LATIN_WORD_RE = re.compile(r"^[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*$")
 _MIXED_TOKEN_RE = re.compile(
-    r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]"
+    r"[\u3005\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\u30fc]"
     r"|[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*"
 )
 
@@ -86,7 +86,7 @@ def compute_script_breakdown(
     hypotheses: list[str],
     normalizer: TextNormalizer | None = None,
 ) -> dict[str, float | int | None]:
-    """Compute separate CJK character error rate and embedded Latin/English word error rate."""
+    """Compute corpus-wide CJK CER and Latin/numeric WER via per-script alignment across all utterances."""
     if len(references) != len(hypotheses):
         raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
     norm = normalizer or TextNormalizer()
@@ -113,6 +113,55 @@ def compute_script_breakdown(
         "latin_wer": ((ls + ld + li) / ln) if ln > 0 else None,
         "latin_ref_tokens": ln,
     }
+
+
+def compute_script_strata(
+    references: list[str],
+    hypotheses: list[str],
+    normalizer: TextNormalizer | None = None,
+) -> dict[str, dict[str, float | int | None]]:
+    """Stratify evaluation into cjk_only, code_switched (both CJK & Latin), and latin_only subsets."""
+    if len(references) != len(hypotheses):
+        raise ValueError(f"Length mismatch: {len(references)} refs vs {len(hypotheses)} hyps")
+    norm = normalizer or TextNormalizer()
+    buckets: dict[str, tuple[list[str], list[str]]] = {
+        "cjk_only": ([], []),
+        "code_switched": ([], []),
+        "latin_only": ([], []),
+    }
+    for r, h in zip(references, hypotheses):
+        r_cjk, r_lat = split_tokens_by_script(tokenize_mixed(r, norm))
+        if r_cjk and r_lat:
+            key = "code_switched"
+        elif r_cjk:
+            key = "cjk_only"
+        elif r_lat:
+            key = "latin_only"
+        else:
+            continue
+        buckets[key][0].append(r)
+        buckets[key][1].append(h)
+
+    strata: dict[str, dict[str, float | int | None]] = {}
+    for name, (b_refs, b_hyps) in buckets.items():
+        if not b_refs:
+            strata[name] = {
+                "num_samples": 0,
+                "mer_pct": None,
+                "cjk_cer_pct": None,
+                "latin_wer_pct": None,
+                "latin_ref_tokens": 0,
+            }
+            continue
+        bd = compute_script_breakdown(b_refs, b_hyps, normalizer=norm)
+        strata[name] = {
+            "num_samples": len(b_refs),
+            "mer_pct": round(compute_mer(b_refs, b_hyps, normalizer=norm) * 100.0, 2),
+            "cjk_cer_pct": round(bd["cjk_cer"] * 100.0, 2) if bd["cjk_cer"] is not None else None,
+            "latin_wer_pct": round(bd["latin_wer"] * 100.0, 2) if bd["latin_wer"] is not None else None,
+            "latin_ref_tokens": int(bd["latin_ref_tokens"] or 0),
+        }
+    return strata
 
 
 def compute_cer(

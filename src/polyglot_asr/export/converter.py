@@ -8,11 +8,9 @@ import logging
 import shutil
 import subprocess
 import sys
-import time
 import unicodedata
 from itertools import combinations
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -313,50 +311,3 @@ def export_dependencies(ct2=False, mlx=False, converter_script=None, qwen=False)
     if mlx:
         status["--mlx-converter"] = bool(converter_script and Path(converter_script).is_file())
     return status
-
-
-def benchmark_local_rtf(
-    model_path: str | Path,
-    audio_files: list[str | Path],
-    backend: str = "faster_whisper",
-    compute_type: str = "int8",
-    language: str | None = None,
-) -> dict[str, Any]:
-    """Measure local Real-Time Factor (RTF) and model disk footprint on sample audio files."""
-    import soundfile as sf
-
-    files = [Path(f) for f in audio_files]
-    durations = [sf.info(str(f)).duration for f in files]
-    total_audio_sec = sum(durations)
-    transcripts: list[str] = []
-
-    t0 = time.perf_counter()
-    if backend == "faster_whisper":
-        from faster_whisper import WhisperModel
-
-        model = WhisperModel(str(model_path), device="auto", compute_type=compute_type)
-        for f in files:
-            segs, _ = model.transcribe(str(f), beam_size=5, language=language)
-            transcripts.append(" ".join(s.text.strip() for s in segs).strip())
-    elif backend == "mlx_whisper":
-        import mlx_whisper
-
-        for f in files:
-            res = mlx_whisper.transcribe(str(f), path_or_hf_repo=str(model_path), language=language)
-            transcripts.append(str(res.get("text", "")).strip())
-    else:
-        raise ValueError(f"Unsupported local benchmark backend: {backend!r}")
-    elapsed = time.perf_counter() - t0
-
-    rtf = (elapsed / total_audio_sec) if total_audio_sec > 0 else 0.0
-    p = Path(model_path)
-    return {
-        "backend": backend,
-        "model_path": str(model_path),
-        "model_size_mb": round(disk_bytes(p) / (1024 * 1024), 2) if p.exists() else None,
-        "num_files": len(files),
-        "total_audio_sec": round(total_audio_sec, 2),
-        "total_infer_sec": round(elapsed, 2),
-        "rtf": round(rtf, 4),
-        "transcripts": transcripts,
-    }

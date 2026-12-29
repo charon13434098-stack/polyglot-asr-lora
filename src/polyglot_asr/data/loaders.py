@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import random
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,8 +51,13 @@ def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> D
 
 
 def _detect_text_column(column_names: list[str], spec: DatasetSpec) -> str:
-    if spec.text_column and spec.text_column in column_names:
-        return spec.text_column
+    if spec.text_column:
+        if spec.text_column in column_names:
+            return spec.text_column
+        raise KeyError(
+            f"Configured text_column '{spec.text_column}' not found in '{spec.name}'. "
+            f"Available columns: {column_names}. Refusing silent fallback."
+        )
     candidates = spec.text_column_candidates or [
         "transcription",
         "sentence",
@@ -63,6 +69,48 @@ def _detect_text_column(column_names: list[str], spec: DatasetSpec) -> str:
         if cand in column_names:
             return cand
     raise KeyError(f"Cannot locate text column for '{spec.name}'. Columns: {column_names}")
+
+
+def _partition_single_split_indices(
+    total_n: int,
+    split: str,
+    seed: int = 42,
+    test_ratio: float = 0.15,
+    val_ratio: float = 0.10,
+) -> list[int]:
+    """Deterministically partition a single-split dataset into strictly disjoint train/validation/test indices."""
+    if total_n <= 0:
+        return []
+    if split not in {"train", "validation", "test"}:
+        raise ValueError(f"Unsupported partition split '{split}'. Expected train/validation/test.")
+
+    indices = list(range(total_n))
+    rng = random.Random(seed)
+    rng.shuffle(indices)
+
+    n_test = max(1, round(total_n * test_ratio)) if total_n >= 3 else 0
+    remaining = total_n - n_test
+    n_val = max(1, round(remaining * val_ratio)) if remaining >= 2 else 0
+
+    test_idx = indices[:n_test]
+    val_idx = indices[n_test : n_test + n_val]
+    train_idx = indices[n_test + n_val :]
+
+    if split == "test":
+        return test_idx
+    if split == "validation":
+        return val_idx
+    return train_idx
+
+
+def _extract_sample_ids(ds, dataset_name: str, split: str) -> list[str]:
+    """Preserve stable upstream sample IDs when present, otherwise build deterministic split-scoped IDs."""
+    for id_col in ("id", "utterance_id", "utt_id", "segment_id", "file_id"):
+        if id_col in ds.column_names:
+            vals = ds[id_col]
+            if vals and all(v is not None and str(v).strip() != "" for v in vals):
+                return [f"{dataset_name}:{split}:{v}" for v in vals]
+    return [f"{dataset_name}:{split}:{idx}" for idx in range(len(ds))]
 
 
 def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
@@ -166,24 +214,37 @@ def load_asr_split(
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     hf_split = (spec.splits or {}).get(split, split)
 
+    already_filtered = False
     try:
-        # Handle single-split AudioFolder datasets (e.g., SwitchLingua) by splitting train deterministically
-        try:
-            ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
-        except ValueError:
-            if split in {"validation", "test"}:
+        # Handle single-split AudioFolder datasets (e.g., SwitchLingua) with strictly disjoint 3-way splits
+        # so train NEVER overlaps with validation or test.
+        if spec.splits is None and split in {"train", "validation", "test"}:
+            from datasets import get_dataset_split_names
+
+            try:
+                available_splits = set(
+                    get_dataset_split_names(
+                        spec.hf_id,
+                        config_name=spec.config,
+                        token=token,
+                    )
+                )
+            except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
+                logger.debug("Could not inspect split names for '%s': %s", dataset_name, exc)
+                available_splits = set()
+
+            if available_splits == {"train"} or (available_splits and hf_split not in available_splits):
                 full = _load_hf_dataset_safe(spec.hf_id, spec.config, "train", token)
                 full = _disable_audio_decoding(full, spec.audio_column)
                 if spec.language_filter:
                     full = _filter_by_language(full, spec.language_filter)
-                split_res = full.train_test_split(test_size=0.15, seed=seed)
-                if split == "test":
-                    ds = split_res["test"]
-                else:
-                    val_res = split_res["train"].train_test_split(test_size=0.1, seed=seed)
-                    ds = val_res["test"]
+                    already_filtered = True
+                part_indices = _partition_single_split_indices(len(full), split=split, seed=seed)
+                ds = full.select(part_indices)
             else:
-                raise
+                ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
+        else:
+            ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
     except Exception as exc:
         if optional:
             logger.warning(
@@ -204,14 +265,22 @@ def load_asr_split(
     # materialize thousands of uncompressed float64 waveforms into Arrow RAM/cache (prevents Colab OOM).
     ds = _disable_audio_decoding(ds, audio_col)
 
-    if spec.language_filter:
+    if spec.language_filter and not already_filtered:
         ds = _filter_by_language(ds, spec.language_filter)
+
+    raw_count = len(ds)
+    sample_ids = _extract_sample_ids(ds, dataset_name, split)
 
     limit = max_samples
     if limit is None:
         limit = spec.max_train_samples if split == "train" else spec.max_eval_samples
     if limit is not None and len(ds) > limit:
-        ds = ds.shuffle(seed=seed).select(range(limit))
+        rng = random.Random(seed)
+        selected = list(range(len(ds)))
+        rng.shuffle(selected)
+        selected = selected[:limit]
+        ds = ds.select(selected)
+        sample_ids = [sample_ids[i] for i in selected]
 
     text_col = _detect_text_column(ds.column_names, spec)
     has_duration_col = "duration" in ds.column_names
@@ -236,6 +305,7 @@ def load_asr_split(
         ds = ds.select(keep_indices)
         texts = [texts[i] for i in keep_indices]
         durations = [durations[i] for i in keep_indices]
+        sample_ids = [sample_ids[i] for i in keep_indices]
 
     # Strip all non-audio columns (zero-copy Arrow drop), then attach standardized lightweight columns
     drop_cols = [c for c in ds.column_names if c != audio_col]
@@ -244,13 +314,22 @@ def load_asr_split(
     if audio_col != "audio":
         ds = ds.rename_column(audio_col, "audio")
 
+    ds = ds.add_column("sample_id", sample_ids)
     ds = ds.add_column("text", texts)
     ds = ds.add_column("duration", durations)
     ds = ds.add_column("source", [dataset_name] * len(texts))
 
     # Re-enable lazy 16kHz decoding ONLY after filtering so audio decodes on-the-fly per batch
     ds = ds.cast_column("audio", Audio(sampling_rate=sr, decode=True))
-    logger.info("Prepared '%s' (%s): %d utterances (lazy 16kHz decoding)", dataset_name, split, len(ds))
+    logger.info(
+        "Prepared '%s' (%s, col=%s): %d/%d utterances kept (filtered=%d, lazy 16kHz decoding)",
+        dataset_name,
+        split,
+        text_col,
+        len(ds),
+        raw_count,
+        raw_count - len(ds),
+    )
     return ds
 
 

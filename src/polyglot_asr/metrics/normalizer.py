@@ -7,8 +7,9 @@ import unicodedata
 from dataclasses import dataclass
 
 # Punctuation & symbols to strip while keeping apostrophes inside English contractions
+# and Japanese kanji iteration mark `々` (U+3005).
 _PUNCT_RE = re.compile(
-    r"[\u3000-\u303f\uff00-\uffef\u2000-\u206f"
+    r"[\u3000-\u3004\u3006-\u303f\uff00-\uffef\u2000-\u206f"
     r"!\"#$%&()*+,\-./:;<=>?@\[\\\]^_`{|}~・…—–―「」『』【】《》〈〉（）［］｛｝、。，．！？：；～]+"
 )
 # Lone apostrophes not flanked by ASCII letters (e.g., 'hello' -> hello, don't -> don't)

@@ -5,7 +5,7 @@
 **Code-Switching Multilingual Speech Recognition (`ZH` · `JP` · `EN`) Optimization & Edge Deployment**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen)](#quick-start)
+[![Tests](https://img.shields.io/badge/tests-109%20passed-brightgreen)](#quick-start)
 [![Ruff](https://img.shields.io/badge/lint-ruff%20clean-261230)](#quick-start)
 [![Edge Backends](https://img.shields.io/badge/edge-Apple%20MLX%20%7C%20CTranslate2-000000)](#5-export--local-edge-benchmark)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,24 +32,24 @@ A reproducible research & engineering repository for optimizing **Chinese–Engl
   <img src="docs/assets/ablation_overview.png" alt="Cross-Architecture Ablation and FLEURS Root-Cause Forensics" width="100%" />
 </p>
 
-Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / EN ($n = 350$ each) under unified NFKC + OpenCC `t2s` normalization ([`docs/results.md`](docs/results.md)):
+Evaluated on `CAiRE/ASCEND` test (`1,315` raw → **`1,197` filtered** after `0.5–30s` duration & empty-text filtering) and `google/fleurs` ZH / JA / EN ($n = 350$ each) under unified NFKC + OpenCC `t2s` normalization ([`docs/results.md`](docs/results.md)):
 
-| Model / Experiment | Method / Scope | Replay | ASCEND MER ↓ | ASCEND CJK / EN ↓ | FLEURS-ZH CER ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER ↓ | Bootstrap vs. Base |
+| Model / Experiment | Method / Scope | Target Replay | ASCEND MER ↓ | ASCEND CJK / Latin-Num ↓ | FLEURS-ZH CER ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER ↓ | Paired Bootstrap (`B=1,000`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `whisper-large-v3-turbo` | Zero-shot (809M) | — | 20.07% | 18.17% / 43.48% | 8.56% | 6.10% | 4.76% | baseline (`RTF 0.0273`) |
 | `qwen3-asr-0.6b` | Zero-shot (600M) | — | 11.34% | 9.64% / 26.39% | 7.55% | 9.00% | 4.77% | baseline (`RTF 0.0381`) |
 | `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 12.00% / 22.32% | 11.53% | 5.41% | 7.30% | **-34.81% rel** ($p = 0.006$) |
-| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | 4.64% | 4.74% | **-45.34% rel** ($p < 0.001$) |
-| `exp2_whisper_lora_all-ct2-int8` | Merged `exp2` → CT2 `int8` (782 MB) | 15% | 10.84% | — | 10.05% | **4.52%** | 4.65% | **-0.13% vs. HF** (lossless INT8) |
-| `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`) | 15% | 11.02% | 9.77% / 21.44% | 9.93% | 4.68% | 5.00% | **-45.08% rel** ($p < 0.001$); vs. `exp2` $p = 0.806$ (n.s.) |
-| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`r=32`, `lr=1e-4`, `transcription`) | 20% | 10.01% | 8.12% / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p < 0.001$) |
-| `exp5b_qwen3_asr_lora_reg` | Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `transcription`) | 25% | 9.83% | 7.85% / 22.92% | 21.12% | 13.16% | 5.08% | **-13.31% rel** ($p < 0.001$); vs. `exp5` $p = 0.42$ (n.s.) |
-| **`exp5c_qwen3_asr_lora_raw`** | **Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `raw_transcription`)** | **25%** | **9.75%** | **7.71%** / 23.24% | **6.28%** | 8.05% | **4.47%** | **-14.01% rel** ($p < 0.001$); vs. `exp5b` $p = 0.608$ (n.s.) |
+| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 9.74% / **21.21%** | 10.17% | 4.64% | 4.74% | **-45.34% rel** ($p = 0.000$) |
+| `exp2_whisper_lora_all-ct2-int8` | Merged `exp2` → CT2 `int8` (`819 MB`, `beam=5`) | 15% | 10.84% | — | 10.05% | **4.52%** | 4.65% | -0.13 pp vs. HF *(diff. decoder)* |
+| `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`, `lr=8e-5`) | 15% | 11.02% | 9.77% / 21.44% | 9.93% | 4.68% | 5.00% | **-45.08% rel**; vs. `exp2` $p = 0.806$ (n.s.) |
+| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`r=32`, `lr=1e-4`, `transcription`) | 20% | 10.01% | 8.12% / 22.32% | 16.72% | 11.62% | 5.09% | **-11.69% rel** ($p = 0.000$) |
+| `exp5b_qwen3_asr_lora_reg` | Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `transcription`) | 25% | 9.83% | 7.85% / 22.92% | 21.12% | 13.16% | 5.08% | **-13.31% rel**; vs. `exp5` $p = 0.42$ (n.s.) |
+| **`exp5c_qwen3_asr_lora_raw`** | **Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `raw_transcription`*)** | **25%** | **9.75%** | **7.71%** / 23.24% | **6.28%*** | 8.05%* | **4.47%*** | **-14.01% rel**; vs. `exp5b` $p = 0.608$ (n.s.) |
 
-### Key Verified Findings
-1. **Embedded English rescued on Whisper (-51.2% relative)**: All-linear LoRA + 15% replay (`exp2`) slashed Whisper's embedded English bottleneck from **43.48% → 21.21%** and overall `ASCEND MER` from **20.07% → 10.97%** (**-45.34% rel**, $p < 0.001$), surpassing zero-shot `Qwen3-ASR-0.6B` (`11.34%`) while improving Japanese (`4.64%`) and holding English (`4.74%`). Exporting to **CTranslate2 `int8` (`782 MB`, >50% smaller than 1.6 GB HF FP16)** proved completely lossless, reaching **10.84% ASCEND MER** and `10.05% / 4.52% / 4.65%` on FLEURS ZH/JA/EN.
-2. **DoRA adds training cost without significant accuracy gain (`exp3` vs. `exp2`)**: Under identical all-linear scope and 15% replay, DoRA (`11.02%`) showed no statistically significant difference from standard LoRA (`10.97%`, +0.05%, paired bootstrap $p = 0.806$). Moreover, PEFT's `use_dora=True` recomputes column norms (`||W + BA||_2`) every micro-batch (16× overhead with `gradient_checkpointing=True` + `grad_acc=8`, >29 s/step on L4; disabling checkpointing on A100 `batch=8×4` restores `4.79 s/step`). Standard all-linear LoRA (`exp2`) is therefore the clear Whisper champion.
-3. **Closed-loop root-cause fix on Qwen3-ASR (`exp5` → `exp5b` → `exp5c`)**: When `exp5b` (`lr=2e-5`, `r=16`, `25%` replay) broke 10% on code-switching (`9.83%`) yet regressed *further* on `FLEURS-ZH` (`16.72% → 21.12%`), prediction forensics pinpointed a concrete data-schema pitfall: `google/fleurs` (`cmn_hans_cn`) puts space-delimited single characters in `transcription` (**98.3%** of utterances), causing Qwen3-ASR's BPE LLM `thinker` to emit space-separated Chinese on **98.6%** of `fleurs_zh_test` outputs—shattering Chinese BPE tokens (`S = 1,738`) and triggering mid-UTF-8 truncation (`` on 8 clips). Switching *only* to `raw_transcription` (`exp5c`) produced a clean turnaround across all four suites: **9.75% ASCEND MER** (-14.01% rel vs. base, $p < 0.001$; vs. `exp5b` $p = 0.608$ n.s.), **6.28% FLEURS-ZH** (-14.84 pp), **8.05% FLEURS-JA** (-5.11 pp), and **4.47% FLEURS-EN**—beating the zero-shot baseline on every single benchmark.
+### Key Verified Findings & Boundaries
+1. **Whisper ASCEND error cut by 45.3% (`20.07% → 10.97%`)**: All-linear LoRA + 15% replay (`exp2`) reduced Whisper's corpus Latin/numeric WER from **43.48% → 21.21%** and overall `ASCEND MER` by **-9.10 pp** ($p = 0.000$, `B=1,000`), while improving `FLEURS-JA` (`4.64%`) and holding `FLEURS-EN` (`4.74%`)—though `FLEURS-ZH` regressed `+1.61 pp` (`10.17%`), and `exp1` vs. `exp2` varied both scope and replay together. Exporting `exp2` to **CTranslate2 `int8` (`819.1 MB`, -49.55% vs. 1,623.5 MB HF FP16)** with `beam=5` reached **10.84% ASCEND MER** and `10.05% / 4.52% / 4.65%` on FLEURS ZH/JA/EN.
+2. **DoRA showed no significant accuracy gain over LoRA (`exp3` vs. `exp2`)**: DoRA (`11.02%`) vs. standard LoRA (`10.97%`, +0.05 pp, paired bootstrap $p = 0.806$) yielded no statistically significant difference under our setup, while PEFT's `use_dora=True` incurred heavy per-microbatch column-norm overhead (>29 s/step on L4 with `gradient_checkpointing=True` + `grad_acc=8`; disabling checkpointing on A100 `8×4` restored `4.79 s/step`). Standard all-linear LoRA (`exp2`) was selected for deployment.
+3. **Qwen3-ASR monolingual drift forensics & `raw_transcription` turnaround (`exp5` → `exp5b` → `exp5c`)**: When `exp5b` (`lr=2e-5`, `r=16`, `25%` replay) lowered `ASCEND MER` (`9.83%`) yet degraded `FLEURS-ZH` (`16.72% → 21.12%`, CER `S=1,784 / D=722 / I=319`), prediction forensics found that `google/fleurs` (`cmn_hans_cn`) puts space-delimited Chinese characters in `transcription` (**98.3%** of refs), causing `exp5b` to emit spaced Chinese on **98.6%** of `fleurs_zh_test` outputs (and `U+FFFD` on 8 clips). Switching `configs/datasets.yaml` to `raw_transcription` (`exp5c`) achieved **9.75% ASCEND MER** (-14.01% rel vs. base, $p = 0.000$; vs. `exp5b` $p = 0.608$ n.s.), **6.28% FLEURS-ZH**, **8.05% FLEURS-JA**, and **4.47% FLEURS-EN**. *Boundary*: because `datasets.yaml` controls both training replay and default evaluation loading, fixed-reference 2×2 cross-rescoring is still needed to strictly separate model gain from reference-text normalization differences (see [`docs/results.md`](docs/results.md)).
 
 ### Apple M1 Local Edge Benchmark (Post-Merge `exp2_whisper_lora_all`)
 
@@ -57,15 +57,15 @@ Evaluated on `CAiRE/ASCEND` test ($n = 1{,}315$) and `google/fleurs` ZH / JA / E
   <img src="docs/assets/edge_m1_benchmark.png" alt="Apple M1 Local Edge Deployment Benchmark" width="100%" />
 </p>
 
-Measured locally on **Apple M1** (`polyglot-asr benchmark-edge`, isolated per-engine processes, `n=30` real `CAiRE/ASCEND` test utterances, `83.4s` audio):
+Measured locally on **Apple M1** (`polyglot-asr benchmark-edge`, isolated per-engine processes, `n=30` real `CAiRE/ASCEND` test utterances, `83.4s` audio, ~`2.78s`/clip):
 
-| Export Format | Hardware | Precision | Disk Size (MB) | Cold Load (s) | Peak RSS (MB) | ASCEND-30 MER ↓ | RTF ↓ |
+| Export Format | Hardware & Decoding | Precision | Disk Size (MB) | Cold Load (s) | Peak RSS (MB) | ASCEND-30 MER ↓ | RTF ↓ |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | `faster-whisper` (CT2) | Apple M1 CPU (`beam=5`) | `int8` | 819.1 | **0.49** | 1,454.6 | **10.89%** | 2.636 |
 | `mlx-whisper` | Apple M1 Metal (`greedy`) | `float16` | 1,614.0 | 1.98 | 1,238.9 | 13.20% | **1.001** |
 | `mlx-whisper` | Apple M1 Metal (`greedy`) | `4-bit` | **463.5** | 1.18 | **704.6** | 13.53% | 1.067 |
 
-* `mlx-whisper` Metal runs **2.63× faster** than CT2 CPU on Apple M1; `mlx-whisper 4-bit` cuts disk by **71.3%** (`463.5 MB`) and Peak RSS by **43.1%** (`704.6 MB`) with **no significant MER loss** vs. MLX FP16 ($p = 0.796$). Full breakdown in [`docs/results.md`](docs/results.md).
+* `mlx-whisper` Metal ran **2.63× faster** than CT2 CPU on Apple M1; `mlx-whisper 4-bit` cut disk by **71.3%** (`463.5 MB`) and Peak RSS by **43.1%** (`704.6 MB`) with **no statistically significant MER difference** detected vs. MLX FP16 (+0.33 pp, $p = 0.796$). Note: 6 of the 7 extra edit errors between MLX FP16 and CT2 came from a single `0.91s` repetition outlier (`"哦" → "哦哦哦哦哦哦哦"`); full sensitivity breakdown in [`docs/results.md`](docs/results.md).
 
 ---
 
@@ -107,9 +107,9 @@ flowchart LR
 | **Replay Regularization (15%–20%)** | `google/fleurs` train slices | Balanced ZH / JA / EN replay mixed into CS batches |
 
 ### Unified Evaluation Metrics
-- **MER (Mixed Error Rate)** + **Per-Script Breakdown (`CJK CER` / `Latin WER`)**: character-level for CJK (`Han` / `Hiragana` / `Katakana`) and word-level for Latin/English under a single Levenshtein alignment (`src/polyglot_asr/metrics/mer.py`), with NFKC + optional OpenCC `t2s` normalization.
+- **MER (Mixed Error Rate)** + **Script Breakdown & Strata**: MER computes corpus-level Levenshtein alignment with character-level CJK (`Han` / `Hiragana` / `Katakana` / `々`) and word-level Latin/numeric tokens; `compute_script_breakdown` reports per-script CJK CER and Latin/numeric WER, and `compute_script_strata` isolates true code-switched utterances from single-script utterances (`src/polyglot_asr/metrics/mer.py`), under NFKC + OpenCC `t2s` normalization.
 - **Statistical Significance**: Paired Bootstrap resampling (`polyglot-asr compare`, 1,000 resamples, 95% CI & two-sided $p$-value, excluding zero-token draws) over saved `predictions/*.jsonl`.
-- **Reliability & Efficiency**: Overlap-aware repetition-loop & length-blowup detector (`src/polyglot_asr/metrics/hallucination.py`), Real-Time Factor (`RTF`), and process Peak RSS.
+- **Reliability & Efficiency**: Rule-based suspected hallucination trigger detector (overlap-aware repetition loops & length-blowup heuristic in `src/polyglot_asr/metrics/hallucination.py`), Real-Time Factor (`RTF`), and isolated-process Peak RSS.
 
 ---
 
@@ -155,7 +155,7 @@ polyglot-asr score --ref refs.txt --hyp hyps.txt
 polyglot-asr compare --pred-a outputs/base.jsonl --pred-b outputs/lora.jsonl
 
 # Aggregate multiple eval_summary.json files into Markdown
-polyglot-asr merge-reports outputs/*/eval_summary.json -o docs/results.md
+polyglot-asr merge-reports outputs/*/eval_summary.json -o outputs/merged_results.md
 ```
 
 ### 4. Code-Switching Error Analysis & Dashboard
@@ -233,7 +233,7 @@ polyglot-asr-lora/
 │   ├── export/                  # Safe PEFT merge/CT2/MLX converter, edge runtime & isolated benchmarker
 │   ├── demo/                    # Loopback microphone/upload A/B live transcription server
 │   └── cli.py                   # `polyglot-asr` CLI entry point
-└── tests/                       # 101 unit, spectral, concurrency & safety tests (pytest + ruff)
+└── tests/                       # 109 unit, integrity, spectral, concurrency & safety tests (pytest + ruff)
 ```
 
 ---

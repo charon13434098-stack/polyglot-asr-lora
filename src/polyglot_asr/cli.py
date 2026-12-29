@@ -195,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mr = sub.add_parser("merge-reports", help="Merge multiple eval_summary.json files into one Markdown table.")
     p_mr.add_argument("inputs", nargs="+", help="Paths to eval_summary.json files.")
-    p_mr.add_argument("-o", "--output", default="docs/results.md", help="Output Markdown file path.")
+    p_mr.add_argument("-o", "--output", default="outputs/merged_results.md", help="Output Markdown file path.")
     p_mr.set_defaults(func=_cmd_merge_reports)
 
     scoring_commands = [p_sc, p_cmp]

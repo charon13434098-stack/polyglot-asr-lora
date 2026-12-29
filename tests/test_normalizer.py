@@ -16,3 +16,9 @@ def test_normalizer_japanese_halfwidth_katakana_and_quotes():
 def test_normalizer_lone_apostrophes_removed():
     norm = TextNormalizer(convert_t2s=False)
     assert norm("'hello' it's fine'") == "hello it's fine"
+
+
+def test_normalizer_preserves_japanese_iteration_mark():
+    norm = TextNormalizer(convert_t2s=False)
+    assert norm("時々、人々が行く。") == "時々 人々が行く"
+    assert norm("時々") != norm("時")

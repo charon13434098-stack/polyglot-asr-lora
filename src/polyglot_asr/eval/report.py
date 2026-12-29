@@ -87,7 +87,7 @@ def build_comparison_markdown(summaries: list[dict[str, Any]]) -> str:
 
 
 def merge_eval_summaries(json_paths: list[str | Path], output_md: str | Path) -> Path:
-    """Aggregate multiple eval_summary.json files into a single docs/results.md table."""
+    """Aggregate multiple eval_summary.json files into a standalone Markdown summary table."""
     summaries = [json.loads(Path(p).read_text(encoding="utf-8")) for p in json_paths]
     md = build_comparison_markdown(summaries)
     out = Path(output_md)
