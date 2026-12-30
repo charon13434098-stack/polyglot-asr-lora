@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
 import random
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from polyglot_asr.config import resolve_datasets_config
@@ -27,6 +29,7 @@ class DatasetSpec:
     splits: dict[str, str] | None = None
     max_train_samples: int | None = None
     max_eval_samples: int | None = None
+    partition_seed: int = 42
 
 
 def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> DatasetSpec:
@@ -47,6 +50,7 @@ def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> D
         splits=raw.get("splits"),
         max_train_samples=raw.get("max_train_samples"),
         max_eval_samples=raw.get("max_eval_samples"),
+        partition_seed=int(raw.get("partition_seed", 42)),
     )
 
 
@@ -103,14 +107,46 @@ def _partition_single_split_indices(
     return train_idx
 
 
-def _extract_sample_ids(ds, dataset_name: str, split: str) -> list[str]:
-    """Preserve stable upstream sample IDs when present, otherwise build deterministic split-scoped IDs."""
-    for id_col in ("id", "utterance_id", "utt_id", "segment_id", "file_id"):
+def _extract_recording_and_text_ids(
+    ds,
+    audio_col: str,
+    dataset_name: str,
+    split: str,
+) -> tuple[list[str], list[str | None]]:
+    """Build strictly unique recording-level sample_ids while preserving upstream text IDs separately."""
+    n = len(ds)
+    text_ids: list[str | None] = [None] * n
+    for id_col in ("id", "text_id", "utterance_id", "utt_id", "segment_id"):
         if id_col in ds.column_names:
             vals = ds[id_col]
             if vals and all(v is not None and str(v).strip() != "" for v in vals):
-                return [f"{dataset_name}:{split}:{v}" for v in vals]
-    return [f"{dataset_name}:{split}:{idx}" for idx in range(len(ds))]
+                text_ids = [str(v) for v in vals]
+                break
+
+    # 1) Prefer unique recording filename / path from audio struct or explicit path column
+    candidates: list[str] = []
+    if audio_col in ds.column_names:
+        audio_col_vals = ds[audio_col]
+        for idx, entry in enumerate(audio_col_vals):
+            rec_key = None
+            if isinstance(entry, dict):
+                raw_path = entry.get("path")
+                raw_bytes = entry.get("bytes")
+                if raw_path and str(raw_path).strip():
+                    rec_key = Path(str(raw_path)).name
+                elif raw_bytes:
+                    rec_key = hashlib.sha1(raw_bytes).hexdigest()[:16]
+            if rec_key is None:
+                rec_key = f"row{idx}"
+            candidates.append(f"{dataset_name}:{split}:{rec_key}")
+        if len(set(candidates)) == n:
+            return candidates, text_ids
+
+    # 2) Fallback: combine text_id + row index to guarantee strict per-recording uniqueness
+    unique_ids = [
+        f"{dataset_name}:{split}:{tid or 'row'}:{idx}" for idx, tid in enumerate(text_ids)
+    ]
+    return unique_ids, text_ids
 
 
 def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
@@ -216,8 +252,9 @@ def load_asr_split(
 
     already_filtered = False
     try:
-        # Handle single-split AudioFolder datasets (e.g., SwitchLingua) with strictly disjoint 3-way splits
-        # so train NEVER overlaps with validation or test.
+        # Handle incomplete-split repos (e.g., SwitchLingua with only `train`, or repos missing `test`)
+        # using a FIXED dataset-level partition_seed (decoupled from training seed) so train/val/test
+        # are strictly disjoint across independent training and evaluation runs.
         if spec.splits is None and split in {"train", "validation", "test"}:
             from datasets import get_dataset_split_names
 
@@ -230,16 +267,26 @@ def load_asr_split(
                     )
                 )
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
-                logger.debug("Could not inspect split names for '%s': %s", dataset_name, exc)
-                available_splits = set()
+                raise RuntimeError(
+                    f"Cannot verify upstream split names for '{dataset_name}' ({spec.hf_id}); "
+                    f"refusing unverified single-split fallback to prevent train/test leakage: {exc}"
+                ) from exc
 
-            if available_splits == {"train"} or (available_splits and hf_split not in available_splits):
+            required_three = {"train", "validation", "test"}
+            if not required_three.issubset(available_splits):
+                if "train" not in available_splits:
+                    raise RuntimeError(
+                        f"Dataset '{dataset_name}' lacks 'train' split for deterministic 3-way partition: "
+                        f"available={sorted(available_splits)}"
+                    )
                 full = _load_hf_dataset_safe(spec.hf_id, spec.config, "train", token)
                 full = _disable_audio_decoding(full, spec.audio_column)
                 if spec.language_filter:
                     full = _filter_by_language(full, spec.language_filter)
                     already_filtered = True
-                part_indices = _partition_single_split_indices(len(full), split=split, seed=seed)
+                part_indices = _partition_single_split_indices(
+                    len(full), split=split, seed=spec.partition_seed
+                )
                 ds = full.select(part_indices)
             else:
                 ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
@@ -269,18 +316,14 @@ def load_asr_split(
         ds = _filter_by_language(ds, spec.language_filter)
 
     raw_count = len(ds)
-    sample_ids = _extract_sample_ids(ds, dataset_name, split)
-
     limit = max_samples
     if limit is None:
         limit = spec.max_train_samples if split == "train" else spec.max_eval_samples
     if limit is not None and len(ds) > limit:
-        rng = random.Random(seed)
-        selected = list(range(len(ds)))
-        rng.shuffle(selected)
-        selected = selected[:limit]
-        ds = ds.select(selected)
-        sample_ids = [sample_ids[i] for i in selected]
+        # Preserve Hugging Face Dataset's deterministic Arrow shuffle order for exact parity with historical runs
+        ds = ds.shuffle(seed=seed).select(range(limit))
+
+    sample_ids, text_ids = _extract_recording_and_text_ids(ds, audio_col, dataset_name, split)
 
     text_col = _detect_text_column(ds.column_names, spec)
     has_duration_col = "duration" in ds.column_names
@@ -306,6 +349,7 @@ def load_asr_split(
         texts = [texts[i] for i in keep_indices]
         durations = [durations[i] for i in keep_indices]
         sample_ids = [sample_ids[i] for i in keep_indices]
+        text_ids = [text_ids[i] for i in keep_indices]
 
     # Strip all non-audio columns (zero-copy Arrow drop), then attach standardized lightweight columns
     drop_cols = [c for c in ds.column_names if c != audio_col]
@@ -315,6 +359,7 @@ def load_asr_split(
         ds = ds.rename_column(audio_col, "audio")
 
     ds = ds.add_column("sample_id", sample_ids)
+    ds = ds.add_column("text_id", text_ids)
     ds = ds.add_column("text", texts)
     ds = ds.add_column("duration", durations)
     ds = ds.add_column("source", [dataset_name] * len(texts))

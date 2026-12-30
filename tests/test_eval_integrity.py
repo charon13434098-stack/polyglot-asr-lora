@@ -226,3 +226,257 @@ def test_cli_merge_reports_default_output_does_not_overwrite_docs_results():
     args = parser.parse_args(["merge-reports", "outputs/exp0/eval_summary.json"])
     assert args.output == "outputs/merged_results.md"
     assert args.output != "docs/results.md"
+
+
+def test_recording_ids_stay_unique_when_upstream_text_id_repeats_and_pairing_enforces_sample_id():
+    from polyglot_asr.data.loaders import _extract_recording_and_text_ids
+    from polyglot_asr.eval.error_analysis import pair_predictions
+
+    class FakeDS(dict):
+        @property
+        def column_names(self):
+            return list(self.keys())
+
+        def __len__(self):
+            return len(self["id"])
+
+    # Same text_id (101) recorded by two distinct speakers/files
+    ds = FakeDS(
+        id=[101, 101, 102],
+        audio=[
+            {"path": "/tmp/spk1_101.wav"},
+            {"path": "/tmp/spk2_101.wav"},
+            {"path": "/tmp/spk1_102.wav"},
+        ],
+    )
+    sample_ids, text_ids = _extract_recording_and_text_ids(ds, "audio", "fleurs_zh", "test")
+    assert len(set(sample_ids)) == 3
+    assert text_ids == ["101", "101", "102"]
+
+    # Pairing must reject mismatched sample_id even when index and reference match
+    a = [{"index": 0, "sample_id": "fleurs_zh:test:spk1_101.wav", "reference": "你好", "hypothesis": "你好"}]
+    b = [{"index": 0, "sample_id": "fleurs_zh:test:spk2_101.wav", "reference": "你好", "hypothesis": "你好"}]
+    with pytest.raises(ValueError, match="sample_id"):
+        pair_predictions(a, b)
+
+
+def test_loaders_cross_seed_and_partial_split_never_leak_and_probe_error_fails_closed(monkeypatch):
+    import sys
+    import types
+
+    from polyglot_asr.data import loaders
+
+    class FakeTable:
+        def __init__(self, rows: list[dict]):
+            self._rows = rows
+
+        @property
+        def column_names(self):
+            return list(self._rows[0].keys()) if self._rows else []
+
+        def __len__(self):
+            return len(self._rows)
+
+        def __getitem__(self, key):
+            return [r[key] for r in self._rows]
+
+        def select(self, idxs):
+            return FakeTable([self._rows[i] for i in idxs])
+
+        def shuffle(self, seed=42):
+            import random as _r
+
+            idxs = list(range(len(self._rows)))
+            _r.Random(seed).shuffle(idxs)
+            return self.select(idxs)
+
+        def remove_columns(self, cols):
+            drop = set(cols)
+            return FakeTable([{k: v for k, v in r.items() if k not in drop} for r in self._rows])
+
+        def rename_column(self, old, new):
+            return FakeTable([{(new if k == old else k): v for k, v in r.items()} for r in self._rows])
+
+        def add_column(self, name, vals):
+            return FakeTable([{**r, name: v} for r, v in zip(self._rows, vals)])
+
+        def cast_column(self, col, _feat):
+            return self
+
+    full_rows = [
+        {"audio": {"path": f"rec_{i:03d}.wav"}, "text": f"utt {i}", "duration": 2.0}
+        for i in range(60)
+    ]
+    ds_cfg = {
+        "sampling_rate": 16000,
+        "min_duration_sec": 0.5,
+        "max_duration_sec": 30.0,
+        "datasets": {
+            "partial_ds": {
+                "hf_id": "fake/partial",
+                "text_column": "text",
+                "audio_column": "audio",
+                "partition_seed": 42,
+            }
+        },
+    }
+
+    # Case 1: Upstream only has train+validation (missing test) AND different caller seeds (7 vs 99)
+    fake_datasets = types.SimpleNamespace(
+        Audio=lambda **kw: kw,
+        get_dataset_split_names=lambda *a, **kw: ["train", "validation"],
+    )
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+    monkeypatch.setattr(loaders, "_load_hf_dataset_safe", lambda *a, **kw: FakeTable(full_rows))
+
+    train_ds = loaders.load_asr_split("partial_ds", split="train", seed=7, datasets_cfg=ds_cfg)
+    val_ds = loaders.load_asr_split("partial_ds", split="validation", seed=13, datasets_cfg=ds_cfg)
+    test_ds = loaders.load_asr_split("partial_ds", split="test", seed=99, datasets_cfg=ds_cfg)
+
+    train_texts, val_texts, test_texts = set(train_ds["text"]), set(val_ds["text"]), set(test_ds["text"])
+    assert train_texts.isdisjoint(test_texts)
+    assert train_texts.isdisjoint(val_texts)
+    assert val_texts.isdisjoint(test_texts)
+    assert len(train_texts | val_texts | test_texts) == 60
+
+    # Case 2: Split probing failure fails closed instead of silently returning unpartitioned train
+    def _boom(*a, **kw):
+        raise ConnectionError("network down")
+
+    fake_datasets_fail = types.SimpleNamespace(Audio=lambda **kw: kw, get_dataset_split_names=_boom)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_fail)
+    with pytest.raises(RuntimeError, match="prevent train/test leakage"):
+        loaders.load_asr_split("partial_ds", split="train", seed=42, datasets_cfg=ds_cfg)
+
+
+def test_eval_runner_busts_cache_on_inplace_weight_swap_corrupt_jsonl_and_removed_suite(
+    tmp_path: Path, monkeypatch
+):
+    calls: list[str] = []
+
+    class FakeDataset(list):
+        def __getitem__(self, key):
+            if key in {"text", "duration", "sample_id", "text_id"}:
+                return [row[key] for row in self]
+            return super().__getitem__(key)
+
+    class FakeBackend:
+        def __init__(self, model_cfg):
+            self.adapter = model_cfg.get("adapter_path")
+
+        def transcribe(self, dataset, suite_name: str):
+            calls.append(suite_name)
+            return [row["text"] for row in dataset], 0.05
+
+        def close(self):
+            pass
+
+    def fake_load(dataset_name, split="test", max_samples=None, **kwargs):
+        return FakeDataset(
+            [
+                {
+                    "sample_id": f"{dataset_name}:{split}:rec_{i}.wav",
+                    "text_id": str(i),
+                    "text": "测试 Python",
+                    "duration": 2.0,
+                    "audio": {"array": [], "sampling_rate": 16000},
+                }
+                for i in range(2)
+            ]
+        )
+
+    monkeypatch.setattr(runner, "_create_backend", FakeBackend)
+    monkeypatch.setattr(runner, "load_asr_split", fake_load)
+
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    weight_file = adapter_dir / "adapter_model.safetensors"
+    weight_file.write_bytes(b"weights-v1")
+
+    ds_cfg = {"datasets": {"s1": {"hf_id": "a", "text_column": "raw"}, "s2": {"hf_id": "b", "text_column": "raw"}}}
+    out_dir = tmp_path / "out"
+    cfg = {
+        "experiment_name": "hardening",
+        "output_dir": str(out_dir),
+        "models": [{"name": "m1", "backend": "whisper_hf", "model_id": "dummy", "adapter_path": str(adapter_dir)}],
+        "eval_suites": [
+            {"name": "suite1", "dataset": "s1", "split": "test"},
+            {"name": "suite2", "dataset": "s2", "split": "test"},
+        ],
+        "normalizer": {"convert_t2s": False},
+    }
+
+    runner.run_eval_config(cfg, datasets_cfg=ds_cfg, resume=True)
+    assert calls == ["suite1", "suite2"]
+
+    # 1) Same adapter path, modified weights bytes -> MUST bust cache
+    calls.clear()
+    weight_file.write_bytes(b"weights-v2-changed-size")
+    runner.run_eval_config(cfg, datasets_cfg=ds_cfg, resume=True)
+    assert calls == ["suite1", "suite2"]
+
+    # 2) Corrupted/truncated prediction JSONL ('{') -> MUST bust cache for that suite
+    calls.clear()
+    (out_dir / "predictions" / "m1__suite1.jsonl").write_text("{", encoding="utf-8")
+    runner.run_eval_config(cfg, datasets_cfg=ds_cfg, resume=True)
+    assert calls == ["suite1"]
+
+    # 3) Removing suite2 from config -> MUST prune suite2 from summary
+    calls.clear()
+    pruned_cfg = json.loads(json.dumps(cfg))
+    pruned_cfg["eval_suites"] = [cfg["eval_suites"][0]]
+    summary = runner.run_eval_config(pruned_cfg, datasets_cfg=ds_cfg, resume=True)
+    assert list(summary["results"]["m1"].keys()) == ["suite1"]
+
+
+def test_qwen3_target_routes_pure_english_ascend_and_metric_matched_bootstrap():
+    from polyglot_asr.metrics.mer import paired_bootstrap_metric_test
+    from polyglot_asr.train.qwen3_asr_lora import format_qwen3_target
+
+    assert format_qwen3_target("what about you", "ascend") == "language English<asr_text>what about you"
+    assert format_qwen3_target("我喜欢 Python", "ascend") == "language Chinese<asr_text>我喜欢 Python"
+
+    refs = ["hello world test"] * 10
+    hyps_a = ["hello earth test"] * 10
+    hyps_b = ["hello world test"] * 10
+    res_wer = paired_bootstrap_metric_test(refs, hyps_a, hyps_b, metric="wer", num_bootstrap=200, seed=42)
+    res_cer = paired_bootstrap_metric_test(refs, hyps_a, hyps_b, metric="cer", num_bootstrap=200, seed=42)
+    assert res_wer.metric == "wer" and res_cer.metric == "cer"
+    assert res_wer.mer_a != res_cer.mer_a
+    assert res_wer.zero_crossing_draws == 0
+    assert res_wer.mc_upper95_p > 0.0
+
+
+def test_public_audit_counts_and_results_md_tables_stay_in_sync():
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[1]
+    script_path = root / "scripts" / "verify_archived_results.py"
+    spec = importlib.util.spec_from_file_location("verify_archived_results", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    audit_path = root / "docs" / "audit_summary.json"
+    counts_path = root / "docs" / "public_utterance_counts.json.gz"
+    results_md = (root / "docs" / "results.md").read_text(encoding="utf-8")
+
+    # 1) Offline public verification must pass cleanly without private outputs/
+    mod.verify_public_counts(audit_path, counts_path)
+
+    # 2) Auto-generated tables embedded in docs/results.md must match audit_summary.json byte-for-byte
+    start_marker = "<!-- AUTO-GENERATED-AUDIT-TABLES:START -->\n"
+    end_marker = "<!-- AUTO-GENERATED-AUDIT-TABLES:END -->"
+    assert start_marker in results_md and end_marker in results_md
+    embedded = results_md.split(start_marker, 1)[1].split(end_marker, 1)[0]
+    expected = mod.render_audit_markdown_tables(json.loads(audit_path.read_text(encoding="utf-8")))
+    assert embedded == expected
+
+    # 3) Strict alignment check must raise AuditFailureError on duration mismatch
+    bad_data = {
+        "m1": {s: [{"index": 0, "reference": "a", "hypothesis": "a", "duration": 1.0}] for s in mod.SUITES},
+        "m2": {s: [{"index": 0, "reference": "a", "hypothesis": "a", "duration": 2.0}] for s in mod.SUITES},
+    }
+    with pytest.raises(mod.AuditFailureError, match="duration mismatch"):
+        mod._validate_suite_alignment(bad_data, [("m1", "x"), ("m2", "y")])
+

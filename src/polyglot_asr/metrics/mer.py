@@ -211,15 +211,23 @@ class BootstrapResult:
     num_samples: int
     num_bootstrap: int
     valid_bootstrap_draws: int
+    metric: str = "mer"
+    zero_crossing_draws: int = 0
+    mc_upper95_p: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "metric": self.metric,
             "mer_a_pct": round(self.mer_a * 100.0, 2),
             "mer_b_pct": round(self.mer_b * 100.0, 2),
+            "metric_a_pct": round(self.mer_a * 100.0, 2),
+            "metric_b_pct": round(self.mer_b * 100.0, 2),
             "diff_b_minus_a_pct": round(self.diff_b_minus_a * 100.0, 2),
             "relative_reduction_pct": round(self.relative_reduction_pct, 2),
             "ci95_diff_pct": [round(self.ci95_low * 100.0, 2), round(self.ci95_high * 100.0, 2)],
             "p_value": round(self.p_value, 4),
+            "zero_crossing_draws": self.zero_crossing_draws,
+            "mc_upper95_p": round(self.mc_upper95_p, 5),
             "significant_p05": self.significant,
             "num_samples": self.num_samples,
             "num_bootstrap": self.num_bootstrap,
@@ -227,43 +235,54 @@ class BootstrapResult:
         }
 
 
-def paired_bootstrap_mer_test(
-    references: list[str],
-    hypotheses_a: list[str],
-    hypotheses_b: list[str],
+def utterance_metric_counts(
+    reference: str,
+    hypothesis: str,
+    metric: str = "mer",
+    normalizer: TextNormalizer | None = None,
+) -> tuple[int, int]:
+    """Return per-utterance (edit_errors, ref_units) for MER, CER, or WER."""
+    norm = normalizer or TextNormalizer()
+    m = metric.lower()
+    if m == "mer":
+        rt = tokenize_mixed(reference, norm)
+        ht = tokenize_mixed(hypothesis, norm)
+    elif m == "cer":
+        rt = list(norm(reference).replace(" ", ""))
+        ht = list(norm(hypothesis).replace(" ", ""))
+    elif m == "wer":
+        rt = norm(reference).split()
+        ht = norm(hypothesis).split()
+    else:
+        raise ValueError(f"Unsupported metric '{metric}'. Expected one of: mer, cer, wer.")
+    s, d, i, n = _utterance_error_counts(rt, ht)
+    return s + d + i, n
+
+
+def paired_bootstrap_from_counts(
+    counts_a: list[tuple[int, int]],
+    counts_b: list[tuple[int, int]],
     num_bootstrap: int = 1000,
     seed: int = 42,
-    normalizer: TextNormalizer | None = None,
+    metric: str = "mer",
 ) -> BootstrapResult:
-    """Paired bootstrap significance test comparing baseline (A) vs candidate (B) on corpus MER.
-
-    Two-sided p-value tests H0: MER(B) == MER(A). Negative diff_b_minus_a means B is better than A.
-    """
-    n_utt = len(references)
-    if n_utt == 0 or len(hypotheses_a) != n_utt or len(hypotheses_b) != n_utt:
-        raise ValueError("references, hypotheses_a, and hypotheses_b must be non-empty and equal length")
-
-    norm = normalizer or TextNormalizer()
-    counts_a: list[tuple[int, int]] = []
-    counts_b: list[tuple[int, int]] = []
-
-    for r, ha, hb in zip(references, hypotheses_a, hypotheses_b):
-        rt = tokenize_mixed(r, norm)
-        sa, da, ia, na = _utterance_error_counts(rt, tokenize_mixed(ha, norm))
-        sb, db, ib, nb = _utterance_error_counts(rt, tokenize_mixed(hb, norm))
-        counts_a.append((sa + da + ia, na))
-        counts_b.append((sb + db + ib, nb))
+    """Paired bootstrap over precomputed per-utterance (errors, ref_units) pairs."""
+    n_utt = len(counts_a)
+    if n_utt == 0 or len(counts_b) != n_utt:
+        raise ValueError("counts_a and counts_b must be non-empty and equal length")
 
     total_err_a = sum(e for e, _ in counts_a)
     total_err_b = sum(e for e, _ in counts_b)
     total_ref = sum(n for _, n in counts_a)
+    if total_ref != sum(n for _, n in counts_b):
+        raise ValueError("Paired counts must share identical total reference units")
 
     if not total_ref or num_bootstrap < 1:
         raise ValueError("Bootstrap requires reference tokens and at least one draw")
-    mer_a = total_err_a / total_ref
-    mer_b = total_err_b / total_ref
-    observed_diff = mer_b - mer_a
-    rel_red = ((mer_a - mer_b) / mer_a * 100.0) if mer_a > 0 else 0.0
+    val_a = total_err_a / total_ref
+    val_b = total_err_b / total_ref
+    observed_diff = val_b - val_a
+    rel_red = ((val_a - val_b) / val_a * 100.0) if val_a > 0 else 0.0
 
     rng = random.Random(seed)
     diffs: list[float] = []
@@ -296,13 +315,14 @@ def paired_bootstrap_mer_test(
     diffs.sort()
     ci_low = diffs[int(0.025 * valid)]
     ci_high = diffs[min(int(0.975 * valid), valid - 1)]
-    # Two-sided bootstrap p-value from the proportion crossing zero
-    p_one_sided = min(ge_zero, le_zero) / valid
-    p_value = min(1.0, 2.0 * p_one_sided)
+    crossings = min(ge_zero, le_zero)
+    p_value = min(1.0, 2.0 * (crossings / valid))
+    # One-sided 95% Monte Carlo upper bound on two-sided crossing rate when crossings == 0
+    mc_upper95 = min(1.0, 2.0 * (1.0 - 0.05 ** (1.0 / valid))) if crossings == 0 else p_value
 
     return BootstrapResult(
-        mer_a=mer_a,
-        mer_b=mer_b,
+        mer_a=val_a,
+        mer_b=val_b,
         diff_b_minus_a=observed_diff,
         relative_reduction_pct=rel_red,
         ci95_low=ci_low,
@@ -312,6 +332,52 @@ def paired_bootstrap_mer_test(
         num_samples=n_utt,
         num_bootstrap=num_bootstrap,
         valid_bootstrap_draws=valid,
+        metric=metric.lower(),
+        zero_crossing_draws=crossings,
+        mc_upper95_p=mc_upper95,
+    )
+
+
+def paired_bootstrap_metric_test(
+    references: list[str],
+    hypotheses_a: list[str],
+    hypotheses_b: list[str],
+    metric: str = "mer",
+    num_bootstrap: int = 1000,
+    seed: int = 42,
+    normalizer: TextNormalizer | None = None,
+) -> BootstrapResult:
+    """Paired bootstrap significance test comparing baseline (A) vs candidate (B) on corpus MER/CER/WER."""
+    n_utt = len(references)
+    if n_utt == 0 or len(hypotheses_a) != n_utt or len(hypotheses_b) != n_utt:
+        raise ValueError("references, hypotheses_a, and hypotheses_b must be non-empty and equal length")
+
+    norm = normalizer or TextNormalizer()
+    counts_a = [utterance_metric_counts(r, ha, metric=metric, normalizer=norm) for r, ha in zip(references, hypotheses_a)]
+    counts_b = [utterance_metric_counts(r, hb, metric=metric, normalizer=norm) for r, hb in zip(references, hypotheses_b)]
+    return paired_bootstrap_from_counts(counts_a, counts_b, num_bootstrap=num_bootstrap, seed=seed, metric=metric)
+
+
+def paired_bootstrap_mer_test(
+    references: list[str],
+    hypotheses_a: list[str],
+    hypotheses_b: list[str],
+    num_bootstrap: int = 1000,
+    seed: int = 42,
+    normalizer: TextNormalizer | None = None,
+) -> BootstrapResult:
+    """Paired bootstrap significance test comparing baseline (A) vs candidate (B) on corpus MER.
+
+    Two-sided p-value tests H0: MER(B) == MER(A). Negative diff_b_minus_a means B is better than A.
+    """
+    return paired_bootstrap_metric_test(
+        references=references,
+        hypotheses_a=hypotheses_a,
+        hypotheses_b=hypotheses_b,
+        metric="mer",
+        num_bootstrap=num_bootstrap,
+        seed=seed,
+        normalizer=normalizer,
     )
 
 

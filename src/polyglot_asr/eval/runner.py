@@ -274,20 +274,47 @@ def _create_backend(model_cfg: dict[str, Any]):
     raise ValueError(f"Unsupported backend: {backend!r}")
 
 
+def _artifact_fingerprint(path_str: str | None) -> str | None:
+    """Hash local model/adapter directory contents (size + sampled bytes) so in-place weight swaps bust cache."""
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.exists():
+        return None
+    hasher = hashlib.sha256()
+    files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+    for f in files:
+        rel = f.name if p.is_file() else str(f.relative_to(p))
+        st = f.stat()
+        hasher.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+        with f.open("rb") as fh:
+            if st.st_size <= 2 * 1024 * 1024:
+                hasher.update(fh.read())
+            else:
+                hasher.update(fh.read(1024 * 1024))
+                fh.seek(-1024 * 1024, 2)
+                hasher.update(fh.read(1024 * 1024))
+    return hasher.hexdigest()[:16]
+
+
 def _compute_run_fingerprint(
     model_cfg: dict[str, Any],
     suite: dict[str, Any],
-    norm_cfg: dict[str, Any],
+    normalizer: TextNormalizer,
     ds_cfg: dict[str, Any],
     max_samples_override: int | None,
 ) -> str:
-    """Hash all evaluation-affecting settings so auto-resume never reuses stale cache across config changes."""
+    """Hash all evaluation-affecting settings + local weight artifacts + actual OpenCC state."""
     ds_entry = (ds_cfg.get("datasets") or {}).get(suite["dataset"], {})
+    req_split = suite.get("split", "test")
+    resolved_split = (ds_entry.get("splits") or {}).get(req_split, req_split)
     payload = {
         "model": {
             "backend": model_cfg.get("backend", "whisper_hf"),
             "model_id": model_cfg.get("model_id"),
+            "model_artifact_fp": _artifact_fingerprint(model_cfg.get("model_id")),
             "adapter_path": model_cfg.get("adapter_path"),
+            "adapter_artifact_fp": _artifact_fingerprint(model_cfg.get("adapter_path")),
             "dtype": model_cfg.get("dtype"),
             "language": model_cfg.get("language"),
             "beam_size": model_cfg.get("beam_size"),
@@ -298,7 +325,9 @@ def _compute_run_fingerprint(
         "suite": {
             "name": suite["name"],
             "dataset": suite["dataset"],
-            "split": suite.get("split", "test"),
+            "split": req_split,
+            "resolved_hf_split": resolved_split,
+            "partition_seed": int(ds_entry.get("partition_seed", 42)),
             "max_samples": max_samples_override or suite.get("max_samples") or ds_entry.get("max_eval_samples"),
             "text_column": ds_entry.get("text_column"),
             "hf_id": ds_entry.get("hf_id"),
@@ -307,9 +336,10 @@ def _compute_run_fingerprint(
             "max_duration_sec": ds_cfg.get("max_duration_sec", 30.0),
         },
         "normalizer": {
-            "convert_t2s": bool(norm_cfg.get("convert_t2s", True)),
-            "lowercase": bool(norm_cfg.get("lowercase", True)),
-            "strip_punctuation": bool(norm_cfg.get("strip_punctuation", True)),
+            "convert_t2s": normalizer.convert_t2s,
+            "opencc_active": normalizer.opencc_active,
+            "lowercase": normalizer.lowercase,
+            "strip_punctuation": normalizer.strip_punctuation,
         },
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -325,7 +355,19 @@ def _can_reuse_cached_suite(
         return False
     if cached_entry.get("run_fingerprint") != expected_fingerprint:
         return False
-    return pred_file is None or (pred_file.is_file() and pred_file.stat().st_size > 0)
+    if pred_file is None:
+        return True
+    if not pred_file.is_file() or pred_file.stat().st_size == 0:
+        return False
+    # Verify cached prediction JSONL is structurally valid and matches expected sample count
+    from polyglot_asr.eval.error_analysis import load_predictions
+
+    try:
+        rows = load_predictions(pred_file)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    expected_n = cached_entry.get("num_samples")
+    return expected_n is None or len(rows) == expected_n
 
 
 def _load_existing_results(output_dir: str | Path | None, resume: bool) -> dict[str, dict[str, Any]]:
@@ -367,6 +409,13 @@ def run_eval_config(
 
     results = _load_existing_results(output_dir, resume=resume)
     suites_cfg = cfg.get("eval_suites", [])
+    configured_models = {m["name"] for m in cfg.get("models", [])}
+    configured_suites = {s["name"] for s in suites_cfg}
+
+    # Drop models or suites removed from the active configuration so stale entries never linger
+    for stale_model in list(results.keys()):
+        if stale_model not in configured_models:
+            results.pop(stale_model, None)
 
     def _build_summary() -> dict[str, Any]:
         return {
@@ -383,22 +432,26 @@ def run_eval_config(
 
     for model_cfg in cfg.get("models", []):
         model_name = model_cfg["name"]
-        results.setdefault(model_name, {})
+        model_results = results.setdefault(model_name, {})
+        for stale_suite in list(model_results.keys()):
+            if stale_suite not in configured_suites:
+                model_results.pop(stale_suite, None)
 
         pending_suites: list[tuple[dict[str, Any], str]] = []
         for s in suites_cfg:
             suite_name = s["name"]
-            fp = _compute_run_fingerprint(model_cfg, s, norm_cfg, ds_cfg, max_samples_override)
+            fp = _compute_run_fingerprint(model_cfg, s, normalizer, ds_cfg, max_samples_override)
             safe_name = f"{model_name}__{suite_name}".replace("/", "_")
             pred_file = (pred_dir / f"{safe_name}.jsonl") if pred_dir is not None else None
-            if resume and _can_reuse_cached_suite(results[model_name].get(suite_name), fp, pred_file):
+            if resume and _can_reuse_cached_suite(model_results.get(suite_name), fp, pred_file):
                 continue
-            if suite_name in results[model_name]:
+            if suite_name in model_results:
                 logger.info(
                     "Invalidating stale cached result for '%s' [%s] (fingerprint or prediction mismatch).",
                     model_name,
                     suite_name,
                 )
+                model_results.pop(suite_name, None)
             pending_suites.append((s, fp))
 
         if not pending_suites:
@@ -428,6 +481,10 @@ def run_eval_config(
                         sample_ids = list(ds["sample_id"])
                     except (KeyError, TypeError, IndexError):
                         sample_ids = [f"{suite['dataset']}:{suite.get('split', 'test')}:{i}" for i in range(len(refs))]
+                    try:
+                        text_ids = list(ds["text_id"])
+                    except (KeyError, TypeError, IndexError):
+                        text_ids = [None] * len(refs)
                 finally:
                     del ds
                     gc.collect()
@@ -445,26 +502,23 @@ def run_eval_config(
                 suite_result["dataset"] = suite["dataset"]
                 suite_result["split"] = suite.get("split", "test")
                 suite_result["text_column"] = ds_entry.get("text_column")
-                results[model_name][suite_name] = suite_result
+                model_results[suite_name] = suite_result
 
                 if pred_dir is not None:
                     safe_name = f"{model_name}__{suite_name}".replace("/", "_")
                     pred_file = pred_dir / f"{safe_name}.jsonl"
                     with pred_file.open("w", encoding="utf-8") as f:
-                        for idx, (sid, r, h, d) in enumerate(zip(sample_ids, refs, hyps, durations)):
-                            f.write(
-                                json.dumps(
-                                    {
-                                        "index": idx,
-                                        "sample_id": sid,
-                                        "reference": r,
-                                        "hypothesis": h,
-                                        "duration": float(d),
-                                    },
-                                    ensure_ascii=False,
-                                )
-                                + "\n"
-                            )
+                        for idx, (sid, tid, r, h, d) in enumerate(zip(sample_ids, text_ids, refs, hyps, durations)):
+                            rec = {
+                                "index": idx,
+                                "sample_id": sid,
+                                "reference": r,
+                                "hypothesis": h,
+                                "duration": float(d),
+                            }
+                            if tid is not None:
+                                rec["text_id"] = tid
+                            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
                 # Flush incremental checkpoint after EVERY suite so Colab disconnects lose zero work
                 if output_dir:

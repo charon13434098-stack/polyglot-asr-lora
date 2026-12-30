@@ -5,7 +5,7 @@
 **Code-Switching Multilingual Speech Recognition (`ZH` · `JP` · `EN`) Optimization & Edge Deployment**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-109%20passed-brightgreen)](#quick-start)
+[![Tests](https://img.shields.io/badge/tests-114%20passed-brightgreen)](#quick-start)
 [![Ruff](https://img.shields.io/badge/lint-ruff%20clean-261230)](#quick-start)
 [![Edge Backends](https://img.shields.io/badge/edge-Apple%20MLX%20%7C%20CTranslate2-000000)](#5-export--local-edge-benchmark)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,24 +32,24 @@ A reproducible research & engineering repository for optimizing **Chinese–Engl
   <img src="docs/assets/ablation_overview.png" alt="Cross-Architecture Ablation and FLEURS Root-Cause Forensics" width="100%" />
 </p>
 
-Evaluated across **all 32 archived prediction JSONLs** (`scripts/verify_archived_results.py` → [`docs/audit_summary.json`](docs/audit_summary.json), `B = 5,000` paired bootstrap) on identical `CAiRE/ASCEND` clips (`1,315` raw → **`1,197` filtered**, incl. **`373` true mixed-script utterances**) and `google/fleurs` ZH / JA / EN (`n = 350` each, unified fixed `raw_transcription` ref; full 2×2 `old`/`raw` cross-rescoring in [`docs/results.md`](docs/results.md)):
+Evaluated across **all 32 archived prediction JSONLs** (`scripts/verify_archived_results.py` → [`docs/audit_summary.json`](docs/audit_summary.json), `B = 5,000` **metric-matched** paired bootstrap: `MER` on ASCEND, `CER` on FLEURS ZH/JA, `WER` on FLEURS EN) on identical `CAiRE/ASCEND` clips (`1,315` raw → **`1,197` filtered**, `2` speakers / `4` sessions, incl. **`373` true mixed-script utterances**) and `google/fleurs` ZH / JA / EN (`n = 350` each). Any clone can verify all headline scores and CIs offline via `python scripts/verify_archived_results.py --verify-public`:
 
-| Model / Experiment | Method / Scope | Target Replay | ASCEND All (`1,197`) ↓ | **True CS-373 MER ↓** | **CS-373 Emb. EN ↓** | FLEURS-ZH CER (`raw`/`old`) ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER (`raw`/`old`) ↓ | Paired Bootstrap (`B=5,000`) |
+| Model / Experiment | Method / Scope | Target Replay | ASCEND All (`1,197`) ↓ | True CS (`373`) MER ↓ | CS-373 Emb. EN ↓ | FLEURS-ZH CER (`raw`/`old`) ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER (`raw`/`old`) ↓ | Paired Bootstrap (`B=5,000`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `whisper-large-v3-turbo` | Zero-shot (809M) | — | 20.07% | 19.63% | 43.70% | 8.45% / 8.56% | 6.09% | 4.88% / 4.76% | baseline (`RTF 0.0273`) |
 | `qwen3-asr-0.6b` | Zero-shot (600M) | — | 11.34% | 12.47% | 32.17% | 7.42% / 7.55% | 8.99% | 4.90% / 4.77% | baseline (`RTF 0.0381`) |
-| `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 10.54% | 24.97% | 11.65% / 11.53% | 5.40% | 7.38% / 7.30% | **-34.81% rel** ($p = 0.0064$) |
-| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 10.05% | **22.75%** | 10.34% / 10.17% | 4.63% | 4.87% / 4.74% | **-45.34% rel** ($p < 0.0004$); CS-373 vs Qwen base $p < 0.0004$ |
-| `exp2_whisper_lora_all-ct2-int8` | Merged `exp2` → CT2 `int8` (`819 MB`, `beam=5`) | 15% | 10.84% | — | — | — / 10.05% | **4.52%** | — / 4.65% | -0.13 pp vs. HF *(diff. decoder)* |
-| `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`, `lr=8e-5`) | 15% | 11.02% | 10.42% | 23.49% | 10.09% / 9.93% | 4.68% | 5.13% / 5.00% | **-45.08% rel**; vs. `exp2` $p = 0.783$ (n.s.) |
-| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`r=32`, `lr=1e-4`, `transcription`) | 20% | 10.01% | **9.73%** | 25.40% | 16.86% / 16.72% | 11.63% | 5.22% / 5.09% | **-11.69% rel** ($p < 0.0004$) |
-| `exp5b_qwen3_asr_lora_reg` | Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `transcription`) | 25% | 9.83% | 9.82% | 26.56% | 21.24% / 21.12% | 13.15% | 5.18% / 5.08% | **-13.31% rel**; vs. `exp5` $p = 0.440$ (n.s.) |
-| **`exp5c_qwen3_asr_lora_raw`** | **Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `raw_transcription`)** | **25%** | **9.75%** | 9.85% | 26.46% | **6.28% / 6.40%** | 8.04% | **4.47% / 4.37%** | **-14.01% rel** ($p < 0.0004$); vs. `exp5b` $p = 0.594$ (n.s.) |
+| `exp1_whisper_lora_attn` | Whisper LoRA (`q,v`) | 0% | 13.08% | 10.54% | 24.97% | 11.65% / 11.53% | 5.40% | 7.38% / 7.30% | -34.81% rel (`p=0.0064`) |
+| `exp2_whisper_lora_all` | Whisper LoRA (`all-linear`) | 15% | 10.97% | 10.05% | **22.75%** | 10.34% / 10.17% | 4.63% | 4.87% / 4.74% | -45.34% rel (`0/5,000`); CS-373 vs Qwen base `0/5,000` |
+| `exp2_whisper_lora_all-ct2-int8` | Merged `exp2` → CT2 `int8` (`819.1 MB`, `beam=5`) | 15% | 10.84% | — | — | — / 10.05% | **4.52%** | — / 4.65% | -0.13 pp vs. HF *(diff. decoder)* |
+| `exp3_whisper_dora_replay` | Whisper DoRA (`all-linear`, `lr=8e-5`) | 15% | 11.02% | 10.42% | 23.49% | 10.09% / 9.93% | 4.68% | 5.13% / 5.00% | -45.08% rel; vs. `exp2` `p=0.7832` (n.s.) |
+| `exp5_qwen3_asr_lora` | Qwen3-ASR LoRA (`r=32`, `lr=1e-4`, `transcription`) | 20% | 10.01% | **9.73%** | 25.40% | 16.86% / 16.72% | 11.63% | 5.22% / 5.09% | -11.69% rel (`0/5,000`) |
+| `exp5b_qwen3_asr_lora_reg` | Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `transcription`) | 25% | 9.83% | 9.82% | 26.56% | 21.24% / 21.12% | 13.15% | 5.18% / 5.08% | -13.31% rel; vs. `exp5` `p=0.4400` (n.s.) |
+| **`exp5c_qwen3_asr_lora_raw`** | **Qwen3-ASR LoRA (`r=16`, `lr=2e-5`, `raw_transcription`)** | **25%** | **9.75%** | 9.85% | 26.46% | **6.28% / 6.40%** | 8.04% | **4.47% / 4.37%** | -14.01% rel (`0/5,000`); vs. `exp5b` `p=0.5944` (n.s.) |
 
 ### Key Verified Findings & Boundaries
-1. **True embedded English halved on Whisper (`43.70% → 22.75%`, -47.9% rel)**: Restricting strictly to the **373 true code-switched utterances**, `exp2` cut Whisper's CS-373 MER from `19.63% → 10.05%` ($p < 0.0004$) and **significantly beat zero-shot `Qwen3-ASR-0.6B` (`12.47%`, -2.42 pp, $p < 0.0004$)** even though overall ASCEND (`10.97%` vs. `11.34%`, $p = 0.308$) was not significant. Comparing `exp1 → exp2`, a single 220-char repetition loop (`idx=949`, `1,708%` MER) explained `1.93 pp` of the ASCEND gap, whereas `exp2` decisively beat `exp1` ($p < 0.0004$) across **all three monolingual FLEURS suites**.
-2. **Fixed-reference 2×2 cross-rescoring confirms `exp5c` recovery (`>99%` genuine model gain)**: Normalized `transcription` vs. `raw_transcription` differ by only **`0.18%` CER on ZH**, **`0.00%` on JA**, and **`0.13%` WER on EN**. Even under the **exact same old `transcription` reference**, `exp5b → exp5c` dropped `FLEURS-ZH` from **`21.12% → 6.40%`** (**-14.72 pp**, $p < 0.0004$), `FLEURS-JA` from **`13.15% → 8.04%`** ($p < 0.0004$), and `FLEURS-EN` from **`5.08% → 4.37%`** ($p = 0.0128$). Crucially, **both** Whisper (`exp2`: `100.0%`) and Qwen3-ASR (`exp5b`: `98.6%`) learned inter-character spacing from old `fleurs_zh` replay, yet Whisper drifted only `+1.61 pp` (`0` `U+FFFD`) while Qwen3-ASR's frozen-encoder BPE `thinker` collapsed `+13.57 pp` (`8` `U+FFFD`)—eliminated completely (`0.0%` spaced, `0` `U+FFFD`) in `exp5c`.
-3. **DoRA negative result & cross-architecture trade-off**: DoRA (`exp3`) showed no significant gain over LoRA (`exp2`, `+0.05 pp`, $p = 0.783$) at far higher training cost (>29 s/step on L4 with checkpointing). Between final champions, `exp5c` beat `exp2` overall (`9.75%` vs. `10.97%`, $p < 0.0004$, driven by CJK-only `6.89%` vs. `9.56%`), while on **True CS-373** both are statistically tied (`9.85%` vs. `10.05%`, $p = 0.663$: `exp5c` wins CJK, `exp2` wins embedded English `22.75%` vs. `26.46%`). Full breakdown in [`docs/results.md`](docs/results.md).
+1. **True embedded English nearly halved on Whisper (`43.70% → 22.75%`, -47.94% rel)**: On the **373 true mixed-script utterances**, `exp2` reduced Whisper's CS-373 MER from `19.63% → 10.05%` (`0/5,000`, `MC95 < 0.0012`) and outperformed zero-shot `Qwen3-ASR-0.6B` (`12.47%`, `-2.42 pp`, `0/5,000`) even though overall ASCEND (`10.97%` vs. `11.34%`, `p=0.3080`) was not significant. Comparing `exp1 → exp2`, a single 224-`"公"` repetition loop (`idx=949`, `1,707.69%` MER) accounted for `1.94 pp` (`91.70%` of net error diff), whereas `exp2` outperformed `exp1` (`0/5,000`) across **all three FLEURS monolingual suites**.
+2. **Fixed-reference 2×2 cross-rescoring confirms `exp5c` recovery**: Normalized `transcription` vs. `raw_transcription` differ by only `0.18%` CER on ZH, `0.00%` on JA, and `0.13%` WER on EN. Under **both** fixed references, `exp5b → exp5c` reduced `FLEURS-ZH` CER by **`-14.72 pp` (`old`: `21.12% → 6.40%`) / `-14.97 pp` (`raw`: `21.24% → 6.28%`)** (`0/5,000`), `FLEURS-JA` CER by **`-5.11 pp`** (`0/5,000`; excl. `idx=115` outlier still `-3.09 pp`), and `FLEURS-EN` WER by **`-0.71 pp`** (`p=0.0120`), dropping spaced Chinese outputs from `98.6% → 0.0%` and `U+FFFD` from `8 → 0`. Both Whisper (`exp2`: `100.0%`) and Qwen3-ASR (`exp5b`: `98.6%`) absorbed spacing from old `fleurs_zh` replay, consistent with `3.03×` (Qwen) vs. `1.69×` (Whisper) token inflation on `FLEURS-ZH` train text.
+3. **DoRA negative result & speaker boundary**: DoRA (`exp3`, `lr=8e-5`) vs. LoRA (`exp2`, `lr=1e-4`) showed no statistically significant MER difference (`+0.05 pp`, `p=0.7832`) at far higher training cost. Between `exp2` and `exp5c`, `exp5c` won overall (`9.75%` vs. `10.97%`, `0/5,000`, `89.93%` from `CJK-only`), while `CS-373` showed no significant difference (`9.85%` vs. `10.05%`, `p=0.6632`) and reversed across the 2 test speakers (`-0.62 pp` vs. `+0.56 pp`). Full auto-generated tables, outlier sensitivity, and caveats in [`docs/results.md`](docs/results.md).
 
 ### Apple M1 Local Edge Benchmark (Post-Merge `exp2_whisper_lora_all`)
 
@@ -95,20 +95,20 @@ flowchart LR
 ## Experimental Design
 
 ### Models
-- **Primary Backbone**: [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) (809M, 32-layer encoder + 4-layer decoder) — evaluated across `LoRA (attn-only)`, `LoRA (all-linear)`, `DoRA`, and `PiSSA`.
-- **Cross-Architecture Comparison**: [`Qwen/Qwen3-ASR-0.6B`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) (`arXiv:2601.21337`, Apache 2.0) — multimodal audio-LLM trained and evaluated on the identical data mix and MER pipeline.
+- **Primary Backbone**: [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) (809M, 32-layer encoder + 4-layer decoder) — evaluated across `LoRA (attn-only)`, `LoRA (all-linear)`, and `DoRA` (`PiSSA` training & safe conversion are supported in code/configs; not formally trained in the current results table).
+- **Cross-Architecture Comparison**: [`Qwen/Qwen3-ASR-0.6B`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) (`arXiv:2601.21337`, Apache 2.0) — multimodal audio-LLM fine-tuned via `.thinker` LoRA (`q/k/v/o/gate/up/down`, which also adapts 54 `q/k/v` modules in the 18-layer audio tower) and scored on the unified MER/CER/WER pipeline.
 
 ### Datasets & Anti-Forgetting Suite
 | Role | Dataset | Coverage |
 | :--- | :--- | :--- |
-| **Core ZH–EN Code-Switching** | [`CAiRE/ASCEND`](https://huggingface.co/datasets/CAiRE/ASCEND) | ~10.6h spontaneous Chinese–English dialogue |
-| **JA–EN / ZH–EN Code-Switching** | [`Shelton1013/SwitchLingua_audio`](https://huggingface.co/datasets/Shelton1013/SwitchLingua_audio) | Multi-language code-switching audio (`jpn` / `zho`, optional gated) |
-| **Monolingual Regression Suite** | [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) | `cmn_hans_cn` (ZH), `ja_jp` (JA), `en_us` (EN) |
-| **Replay Regularization (15%–20%)** | `google/fleurs` train slices | Balanced ZH / JA / EN replay mixed into CS batches |
+| **Core ZH–EN Code-Switching** | [`CAiRE/ASCEND`](https://huggingface.co/datasets/CAiRE/ASCEND) | ~10.6h spontaneous Chinese–English dialogue (`1,197` filtered test clips from 2 speakers) |
+| **JA–EN / ZH–EN Code-Switching** | [`Shelton1013/SwitchLingua_audio`](https://huggingface.co/datasets/Shelton1013/SwitchLingua_audio) | Optional gated corpus (skipped in current runs; deterministic 3-way partition supported) |
+| **Monolingual Regression Suite** | [`google/fleurs`](https://huggingface.co/datasets/google/fleurs) | `cmn_hans_cn` (ZH), `ja_jp` (JA), `en_us` (EN), `n = 350` each |
+| **Replay Regularization (15%–25%)** | `google/fleurs` train slices | Balanced ZH / JA / EN target replay mixed into ASCEND training batches |
 
 ### Unified Evaluation Metrics
 - **MER (Mixed Error Rate)** + **Script Breakdown & Strata**: MER computes corpus-level Levenshtein alignment with character-level CJK (`Han` / `Hiragana` / `Katakana` / `々`) and word-level Latin/numeric tokens; `compute_script_breakdown` reports per-script CJK CER and Latin/numeric WER, and `compute_script_strata` isolates true code-switched utterances from single-script utterances (`src/polyglot_asr/metrics/mer.py`), under NFKC + OpenCC `t2s` normalization.
-- **Statistical Significance**: Paired Bootstrap resampling (`polyglot-asr compare`, 1,000 resamples, 95% CI & two-sided $p$-value, excluding zero-token draws) over saved `predictions/*.jsonl`.
+- **Statistical Significance**: Metric-matched Paired Bootstrap resampling (`paired_bootstrap_metric_test`: `MER` for ASCEND, `CER` for FLEURS ZH/JA, `WER` for FLEURS EN; `B = 5,000` in `scripts/verify_archived_results.py`, reporting exact zero-crossing counts, MC 95% upper bound, and 95% CI).
 - **Reliability & Efficiency**: Rule-based suspected hallucination trigger detector (overlap-aware repetition loops & length-blowup heuristic in `src/polyglot_asr/metrics/hallucination.py`), Real-Time Factor (`RTF`), and isolated-process Peak RSS.
 
 ---
@@ -233,7 +233,7 @@ polyglot-asr-lora/
 │   ├── export/                  # Safe PEFT merge/CT2/MLX converter, edge runtime & isolated benchmarker
 │   ├── demo/                    # Loopback microphone/upload A/B live transcription server
 │   └── cli.py                   # `polyglot-asr` CLI entry point
-└── tests/                       # 109 unit, integrity, spectral, concurrency & safety tests (pytest + ruff)
+└── tests/                       # 114 unit, integrity, spectral, concurrency & safety tests (pytest + ruff)
 ```
 
 ---

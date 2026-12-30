@@ -11,6 +11,7 @@ from typing import Any
 from polyglot_asr.config import resolve_datasets_config
 from polyglot_asr.data.loaders import load_asr_split
 from polyglot_asr.data.mixer import build_mixed_train_dataset, export_jsonl_manifest
+from polyglot_asr.metrics.mer import split_tokens_by_script, tokenize_mixed
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +26,23 @@ _SOURCE_TO_QWEN_LANG = {
 }
 
 
+_CODE_SWITCH_SOURCES = {"ascend", "switchlingua_zho", "switchlingua_jpn"}
+
+
 def format_qwen3_target(text: str, source: str = "ascend") -> str:
-    """Format target text using Qwen3-ASR's mandatory `language <Lang><asr_text>...` protocol."""
+    """Format target text using Qwen3-ASR's `language <Lang><asr_text>...` protocol.
+
+    For mixed-language corpora (e.g., ASCEND, where ~23.8% of train utterances are pure English),
+    pure-Latin utterances receive `language English` instead of conflicting `language Chinese`.
+    """
     clean = str(text or "").strip()
     if "<asr_text>" in clean:
         return clean
     lang = _SOURCE_TO_QWEN_LANG.get(source, "Chinese")
+    if source in _CODE_SWITCH_SOURCES:
+        cjk, latin = split_tokens_by_script(tokenize_mixed(clean))
+        if latin and not cjk:
+            lang = "English"
     return f"language {lang}<asr_text>{clean}"
 
 
@@ -108,15 +120,23 @@ class Qwen3ASRLoRACollator:
         # Mask out prompt + audio placeholder tokens safely regardless of left/right padding
         full_attn = batch.get("attention_mask")
         prompt_attn = prompt_batch.get("attention_mask")
-        if prompt_attn is not None:
-            for idx in range(labels.shape[0]):
-                prompt_len = int(prompt_attn[idx].sum().item())
-                if full_attn is not None:
-                    non_pad = (full_attn[idx] == 1).nonzero(as_tuple=False)
-                    start_pos = int(non_pad[0].item()) if len(non_pad) > 0 else 0
-                else:
-                    start_pos = 0
-                labels[idx, start_pos : start_pos + prompt_len] = -100
+        if prompt_attn is None and "input_ids" in prompt_batch:
+            p_ids = prompt_batch["input_ids"]
+            prompt_attn = (p_ids != pad_id).long() if pad_id is not None else (p_ids * 0 + 1)
+        if prompt_attn is None:
+            raise RuntimeError("Qwen3ASRLoRACollator could not determine prompt length to mask labels.")
+
+        for idx in range(labels.shape[0]):
+            prompt_len = int(prompt_attn[idx].sum().item())
+            if full_attn is not None:
+                non_pad = (full_attn[idx] == 1).nonzero(as_tuple=False)
+                start_pos = int(non_pad[0].item()) if len(non_pad) > 0 else 0
+            elif pad_id is not None:
+                non_pad = (batch["input_ids"][idx] != pad_id).nonzero(as_tuple=False)
+                start_pos = int(non_pad[0].item()) if len(non_pad) > 0 else 0
+            else:
+                start_pos = 0
+            labels[idx, start_pos : start_pos + prompt_len] = -100
 
         # Validate every individual sample in the batch has supervised target tokens (not only batch sum)
         per_sample_valid = [int((labels[idx] != -100).sum().item()) for idx in range(labels.shape[0])]

@@ -15,6 +15,7 @@ dependencies = [
     "jiwer>=3.0.4",
     "numpy>=1.24",
     "tqdm>=4.66",
+    "opencc-python-reimplemented>=0.1.7",
 ]
 
 [project.optional-dependencies]
@@ -27,7 +28,6 @@ train = [
     "soundfile>=0.12.1",
     "librosa>=0.10.2",
     "evaluate>=0.4.3",
-    "opencc-python-reimplemented>=0.1.7",
 ]
 export = [
     "ctranslate2>=4.5.0",

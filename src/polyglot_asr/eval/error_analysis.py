@@ -54,10 +54,10 @@ def load_predictions(path: str | Path) -> list[dict]:
 
 
 def pair_predictions(a: list[dict], b: list[dict]) -> list[dict]:
-    """Validate both files and return B in A's order, preferring id over index."""
+    """Validate both files and return B in A's order, preferring sample_id > id > index."""
     if len(a) != len(b):
         raise ValueError("Prediction counts differ")
-    for key in ("id", "index"):
+    for key in ("sample_id", "id", "index"):
         if any(key in row for row in a + b):
             if any(type(row.get(key)) not in (str, int) for row in a + b):
                 raise ValueError(f"Missing or invalid {key} in paired predictions")
