@@ -318,6 +318,7 @@ def _compute_run_fingerprint(
             "dtype": model_cfg.get("dtype"),
             "language": model_cfg.get("language"),
             "beam_size": model_cfg.get("beam_size"),
+            "batch_size": model_cfg.get("batch_size"),
             "compute_type": model_cfg.get("compute_type"),
             "vad_filter": model_cfg.get("vad_filter"),
             "max_new_tokens": model_cfg.get("max_new_tokens"),
@@ -330,6 +331,10 @@ def _compute_run_fingerprint(
             "partition_seed": int(ds_entry.get("partition_seed", 42)),
             "max_samples": max_samples_override or suite.get("max_samples") or ds_entry.get("max_eval_samples"),
             "text_column": ds_entry.get("text_column"),
+            "text_column_candidates": ds_entry.get("text_column_candidates"),
+            "audio_column": ds_entry.get("audio_column"),
+            "language_filter": ds_entry.get("language_filter"),
+            "sampling_rate": ds_cfg.get("sampling_rate", 16000),
             "hf_id": ds_entry.get("hf_id"),
             "config": ds_entry.get("config"),
             "min_duration_sec": ds_cfg.get("min_duration_sec", 0.5),
@@ -367,7 +372,14 @@ def _can_reuse_cached_suite(
     except (OSError, ValueError, json.JSONDecodeError):
         return False
     expected_n = cached_entry.get("num_samples")
-    return expected_n is None or len(rows) == expected_n
+    if expected_n is not None and len(rows) != expected_n:
+        return False
+    expected_sha = cached_entry.get("predictions_sha256")
+    if expected_sha is not None:
+        actual_sha = hashlib.sha256(pred_file.read_bytes()).hexdigest()[:16]
+        if actual_sha != expected_sha:
+            return False
+    return True
 
 
 def _load_existing_results(output_dir: str | Path | None, resume: bool) -> dict[str, dict[str, Any]]:
@@ -519,6 +531,7 @@ def run_eval_config(
                             if tid is not None:
                                 rec["text_id"] = tid
                             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    suite_result["predictions_sha256"] = hashlib.sha256(pred_file.read_bytes()).hexdigest()[:16]
 
                 # Flush incremental checkpoint after EVERY suite so Colab disconnects lose zero work
                 if output_dir:

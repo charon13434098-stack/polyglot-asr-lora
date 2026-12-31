@@ -28,7 +28,9 @@ All 8 archived models share identical sample counts and per-clip durations on `C
 > **Statistical & Scope Notes**:
 > * `0/5,000` denotes zero sign-crossing draws across 5,000 utterance-level paired bootstrap resamples (one-sided 95% Monte Carlo upper bound on two-sided crossing probability `MC95 < 0.0012`). Utterance-level resampling captures fixed-checkpoint sampling variance only, not multi-seed training variance or speaker-level generalization.
 > * `p > 0.05` indicates **no statistically significant difference detected**, not formal statistical equivalence. Multi-pair comparisons are exploratory without family-wise adjustment.
-> * `exp0`–`exp5b` FLEURS-JA values reflect the `normalizer.py` fix preserving Japanese `々` (`U+3005`, shifting CER by ≤0.01 pp).
+> * `exp0`–`exp5b` FLEURS-JA values reflect the `normalizer.py` fix preserving Japanese `々` (`U+3005`, shifting CER by ≤0.01 pp). Default `OpenCC` `t2s` runs uniformly across suites (`318/350` FLEURS-JA refs contain kanji normalized by OpenCC; disabling OpenCC shifts `exp5c` JA CER by `0.005 pp`, `8.043% → 8.048%`, leaving all conclusions unchanged).
+> * Each `350`-clip FLEURS ZH/JA/EN test subset contains `251 / 240 / 264` unique reference texts (some prompts are read by multiple speakers). Prompt-clustered resampling confirms `exp5b → exp5c` ZH CER `-14.97 pp` (95% CI `[-17.09, -13.03]`) and JA CER `-5.11 pp` (95% CI `[-9.97, -2.23]`), though this does not substitute for independent multi-speaker validation.
+> * The 32 historical archived prediction JSONLs predate per-recording `sample_id` emission (`recording_ids_present: false` in `audit_summary.json`); `--verify-public` explicitly reports which headline metrics are verified from anonymous counts vs. which secondary diagnostics require private JSONLs.
 
 ---
 

@@ -480,3 +480,76 @@ def test_public_audit_counts_and_results_md_tables_stay_in_sync():
     with pytest.raises(mod.AuditFailureError, match="duration mismatch"):
         mod._validate_suite_alignment(bad_data, [("m1", "x"), ("m2", "y")])
 
+
+def test_public_audit_rejects_tampered_metrics_metadata_and_swapped_recordings(tmp_path):
+    import gzip
+    import importlib.util
+
+    from polyglot_asr.metrics.mer import paired_bootstrap_from_counts
+
+    root = Path(__file__).resolve().parents[1]
+    script_path = root / "scripts" / "verify_archived_results.py"
+    spec = importlib.util.spec_from_file_location("verify_archived_results", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    orig_audit = json.loads((root / "docs" / "audit_summary.json").read_text(encoding="utf-8"))
+    with gzip.open(root / "docs" / "public_utterance_counts.json.gz", "rt", encoding="utf-8") as fh:
+        orig_pub = json.load(fh)
+
+    def _run_tampered(audit_obj, pub_obj):
+        a_path = tmp_path / "audit.json"
+        c_path = tmp_path / "counts.json.gz"
+        a_path.write_text(json.dumps(audit_obj), encoding="utf-8")
+        c_path.write_bytes(gzip.compress(json.dumps(pub_obj).encode("utf-8"), mtime=0))
+        mod.verify_public_counts(a_path, c_path)
+
+    # 1) Tampering exp5c FLEURS-ZH CER to 99.99% MUST fail
+    bad = json.loads(json.dumps(orig_audit))
+    bad["fleurs_cross_rescore"]["exp5c_raw"]["zh_cer_fixed_raw_pct"] = 99.99
+    with pytest.raises(mod.AuditFailureError, match="zh_cer_fixed_raw_pct"):
+        _run_tampered(bad, orig_pub)
+
+    # 2) Tampering exp2 embedded EN WER to 99.99% MUST fail
+    bad = json.loads(json.dumps(orig_audit))
+    bad["ascend_strata"]["exp2_all"]["strata"]["code_switched"]["latin_wer_pct"] = 99.99
+    with pytest.raises(mod.AuditFailureError, match="Embedded EN WER"):
+        _run_tampered(bad, orig_pub)
+
+    # 3) Tampering metadata / input_sha256 MUST fail
+    bad = json.loads(json.dumps(orig_audit))
+    bad["input_sha256"]["exp0_whisper__ascend_test"] = "deadbeef00000000"
+    with pytest.raises(mod.AuditFailureError, match="input_sha256"):
+        _run_tampered(bad, orig_pub)
+
+    # 4) Tampering a single FLEURS-ZH old-ref error count on exp3 MUST fail
+    bad_pub = json.loads(json.dumps(orig_pub))
+    bad_pub["suites"]["fleurs_zh_test"]["models"]["exp3_dora"]["fixed_old"][0][0] += 50
+    with pytest.raises(mod.AuditFailureError, match="exp3_dora"):
+        _run_tampered(orig_audit, bad_pub)
+
+    # 5) Swapping recording sample_id on FLEURS MUST fail alignment
+    swapped_fleurs = {
+        "m1": {
+            s: [
+                {"index": 0, "sample_id": "rec_a", "reference": "a", "hypothesis": "a", "duration": 1.0},
+                {"index": 1, "sample_id": "rec_b", "reference": "b", "hypothesis": "b", "duration": 1.0},
+            ]
+            for s in mod.SUITES
+        },
+        "m2": {
+            s: [
+                {"index": 0, "sample_id": "rec_b" if s == "fleurs_zh_test" else "rec_a", "reference": "a", "hypothesis": "a", "duration": 1.0},
+                {"index": 1, "sample_id": "rec_a" if s == "fleurs_zh_test" else "rec_b", "reference": "b", "hypothesis": "b", "duration": 1.0},
+            ]
+            for s in mod.SUITES
+        },
+    }
+    with pytest.raises(mod.AuditFailureError, match="sample_id mismatch"):
+        mod._validate_suite_alignment(swapped_fleurs, [("m1", "x"), ("m2", "y")])
+
+    # 6) Paired bootstrap from counts must reject different per-utterance ref lengths with same sum
+    with pytest.raises(ValueError, match="per-utterance reference units"):
+        paired_bootstrap_from_counts([(1, 2), (0, 4)], [(1, 4), (0, 2)], num_bootstrap=50, seed=42)
+

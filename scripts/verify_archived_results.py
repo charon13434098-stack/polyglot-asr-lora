@@ -108,23 +108,48 @@ def _validate_suite_alignment(
         base_durs = [round(float(r["duration"]), 4) for r in base_rows]
         base_refs = [r["reference"] for r in base_rows]
         base_indices = [r.get("index") for r in base_rows]
+        base_sample_ids = [r.get("sample_id") for r in base_rows]
+        has_sample_ids = all(isinstance(sid, str) and bool(sid) for sid in base_sample_ids)
         if len(set(base_indices)) != n:
             raise AuditFailureError(f"{suite}: duplicate indices detected in {base_name}")
+        if has_sample_ids and len(set(base_sample_ids)) != n:
+            raise AuditFailureError(f"{suite}: duplicate sample_id detected in {base_name}")
 
         same_ref_map: dict[str, bool] = {}
+        all_have_sample_ids = has_sample_ids
         for m, _ in models:
             rows = data[m][suite]
             if len(rows) != n:
                 raise AuditFailureError(f"{suite}: row count mismatch ({m}={len(rows)} vs {base_name}={n})")
             if [r.get("index") for r in rows] != base_indices:
                 raise AuditFailureError(f"{suite}: index ordering mismatch in {m}")
+            row_sample_ids = [r.get("sample_id") for r in rows]
+            row_has_sids = all(isinstance(sid, str) and bool(sid) for sid in row_sample_ids)
+            if has_sample_ids or row_has_sids:
+                if not (has_sample_ids and row_has_sids) or row_sample_ids != base_sample_ids:
+                    raise AuditFailureError(f"{suite}: recording sample_id mismatch in {m}")
+            else:
+                all_have_sample_ids = False
             if [round(float(r["duration"]), 4) for r in rows] != base_durs:
                 raise AuditFailureError(f"{suite}: audio duration mismatch in {m}")
             same_ref = [r["reference"] for r in rows] == base_refs
             same_ref_map[m] = same_ref
-            # On ASCEND, every model must share the exact same reference texts; verify via strict pairing
+            # On ASCEND, every model must share the exact same reference texts & ordering; consume paired output
             if suite == "ascend_test":
-                pair_predictions(base_rows, rows)
+                try:
+                    aligned_b = pair_predictions(base_rows, rows)
+                except ValueError as exc:
+                    raise AuditFailureError(f"{suite}: pairing failed in {m}: {exc}") from exc
+                if len(aligned_b) != n:
+                    raise AuditFailureError(f"{suite}: paired row count mismatch in {m}")
+                for pos, (pa, pb) in enumerate(zip(base_rows, aligned_b)):
+                    if pb is not rows[pos]:
+                        raise AuditFailureError(
+                            f"{suite}: recording order/alignment diverged at position {pos} in {m}"
+                        )
+                    if pa.get("reference") != pb.get("reference"):
+                        raise AuditFailureError(f"{suite}: reference mismatch at position {pos} in {m}")
+                data[m][suite] = aligned_b
             elif m != "exp5c_raw" and not same_ref:
                 raise AuditFailureError(f"{suite}: unexpected reference mismatch in {m}")
 
@@ -132,6 +157,7 @@ def _validate_suite_alignment(
             "num_samples": n,
             "all_counts_equal": True,
             "all_durations_identical": True,
+            "recording_ids_present": all_have_sample_ids,
             "same_raw_reference_as_exp0": same_ref_map,
         }
     return alignment
@@ -323,8 +349,10 @@ def run_full_audit(
         }
 
     # 7. Publicly committable anonymous per-utterance error counts (zero copyrighted text/audio)
+    from polyglot_asr.metrics.mer import _utterance_error_counts
+
     public_counts: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "num_bootstrap": num_bootstrap,
         "seed": seed,
         "opencc_active": norm.opencc_active,
@@ -338,14 +366,34 @@ def run_full_audit(
         for name, _ in DEFAULT_MODELS:
             hyps = [r["hypothesis"] for r in data[name][suite]]
             if suite == "ascend_test":
+                mer_rows = []
+                cjk_rows = []
+                lat_rows = []
+                for r_txt, h_txt in zip(asc_refs, hyps):
+                    mer_rows.append(list(utterance_metric_counts(r_txt, h_txt, "mer", norm)))
+                    rc, rl = split_tokens_by_script(tokenize_mixed(r_txt, norm))
+                    hc, hl = split_tokens_by_script(tokenize_mixed(h_txt, norm))
+                    sc, dc, ic, nc = _utterance_error_counts(rc, hc)
+                    sl, dl, il, nl = _utterance_error_counts(rl, hl)
+                    cjk_rows.append([sc + dc + ic, nc])
+                    lat_rows.append([sl + dl + il, nl])
                 suite_counts["models"][name] = {
-                    "mer": [list(utterance_metric_counts(r, h, "mer", norm)) for r, h in zip(asc_refs, hyps)],
+                    "mer": mer_rows,
+                    "cjk_cer": cjk_rows,
+                    "latin_wer": lat_rows,
                 }
             else:
-                suite_counts["models"][name] = {
+                entry: dict[str, Any] = {
                     "fixed_old": [list(utterance_metric_counts(r, h, pm, norm)) for r, h in zip(ref_old[suite], hyps)],
                     "fixed_raw": [list(utterance_metric_counts(r, h, pm, norm)) for r, h in zip(ref_raw[suite], hyps)],
                 }
+                if suite == "fleurs_zh_test":
+                    entry["mer_raw"] = [
+                        list(utterance_metric_counts(r, h, "mer", norm)) for r, h in zip(ref_raw[suite], hyps)
+                    ]
+                    entry["cjk_spaced_flags"] = [1 if CJK_SPACE_RE.search(h) else 0 for h in hyps]
+                    entry["utf8_replacement_flags"] = [1 if "\ufffd" in h else 0 for h in hyps]
+                suite_counts["models"][name] = entry
         public_counts["suites"][suite] = suite_counts
 
     audit = {
@@ -366,31 +414,88 @@ def run_full_audit(
     return audit, public_counts
 
 
-def verify_public_counts(audit_path: Path, counts_path: Path) -> None:
-    """Independently re-compute headline metrics & metric-matched bootstraps from public anonymous counts."""
+def verify_public_counts(audit_path: Path, counts_path: Path) -> dict[str, list[str]]:
+    """Independently re-compute ALL main-table headline metrics & bootstraps from public counts."""
     audit = json.loads(audit_path.read_text(encoding="utf-8"))
     with gzip.open(counts_path, "rt", encoding="utf-8") as fh:
         pub = json.load(fh)
+
+    # 0. Metadata & input provenance parity
+    for key in ("num_bootstrap", "seed", "opencc_active", "input_sha256"):
+        if audit.get(key) != pub.get(key):
+            raise AuditFailureError(
+                f"Public metadata mismatch for '{key}': audit={audit.get(key)!r} != pub={pub.get(key)!r}"
+            )
 
     num_b = int(pub["num_bootstrap"])
     seed = int(pub["seed"])
     strata = pub["ascend_strata_labels"]
     cs_idx = [i for i, s in enumerate(strata) if s == "code_switched"]
+    cjk_only_idx = [i for i, s in enumerate(strata) if s == "cjk_only"]
+    lat_only_idx = [i for i, s in enumerate(strata) if s == "latin_only"]
 
-    # 1. Verify ASCEND headline MER & all paired bootstraps
+    def _rate_pct(pairs: list[tuple[int, int]]) -> float:
+        denom = sum(n for _, n in pairs)
+        return round(sum(e for e, _ in pairs) / denom * 100.0, 2) if denom else 0.0
+
+    # 1. Fast deterministic O(N) headline metric checks across ALL 4 suites (fail fast before B=5,000 bootstraps)
     asc_models = pub["suites"]["ascend_test"]["models"]
+    if set(asc_models.keys()) != set(audit["ascend_strata"].keys()):
+        raise AuditFailureError("Model set mismatch between public counts and audit_summary.json")
     for name, m_counts in asc_models.items():
-        pairs = [(e, n) for e, n in m_counts["mer"]]
-        mer_pct = round(sum(e for e, _ in pairs) / sum(n for _, n in pairs) * 100.0, 2)
-        expected = audit["ascend_strata"][name]["all_mer_pct"]
-        if mer_pct != expected:
-            raise AuditFailureError(f"Public count mismatch for {name} ASCEND MER: {mer_pct} != {expected}")
-        cs_pairs = [pairs[i] for i in cs_idx]
-        cs_mer_pct = round(sum(e for e, _ in cs_pairs) / sum(n for _, n in cs_pairs) * 100.0, 2)
-        exp_cs = audit["ascend_strata"][name]["strata"]["code_switched"]["mer_pct"]
-        if cs_mer_pct != exp_cs:
-            raise AuditFailureError(f"Public count mismatch for {name} CS-373 MER: {cs_mer_pct} != {exp_cs}")
+        mer_pairs = [(e, n) for e, n in m_counts["mer"]]
+        cjk_pairs = [(e, n) for e, n in m_counts["cjk_cer"]]
+        lat_pairs = [(e, n) for e, n in m_counts["latin_wer"]]
+        aud_m = audit["ascend_strata"][name]
+        if _rate_pct(mer_pairs) != aud_m["all_mer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} ASCEND MER")
+        if _rate_pct([mer_pairs[i] for i in cjk_only_idx]) != aud_m["strata"]["cjk_only"]["mer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} CJK-only MER")
+        if _rate_pct([mer_pairs[i] for i in cs_idx]) != aud_m["strata"]["code_switched"]["mer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} CS-373 MER")
+        if _rate_pct([cjk_pairs[i] for i in cs_idx]) != aud_m["strata"]["code_switched"]["cjk_cer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} CS-373 CJK CER")
+        if _rate_pct([lat_pairs[i] for i in cs_idx]) != aud_m["strata"]["code_switched"]["latin_wer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} CS-373 Embedded EN WER")
+        if _rate_pct([lat_pairs[i] for i in lat_only_idx]) != aud_m["strata"]["latin_only"]["latin_wer_pct"]:
+            raise AuditFailureError(f"Public count mismatch for {name} EN-only WER")
 
+    fleurs_field_map = {
+        "fleurs_zh_test": ("zh_cer_fixed_old_pct", "zh_cer_fixed_raw_pct"),
+        "fleurs_ja_test": ("ja_cer_fixed_old_pct", "ja_cer_fixed_raw_pct"),
+        "fleurs_en_test": ("en_wer_fixed_old_pct", "en_wer_fixed_raw_pct"),
+    }
+    for suite in SUITES[1:]:
+        s_models = pub["suites"][suite]["models"]
+        if set(s_models.keys()) != set(audit["fleurs_cross_rescore"].keys()):
+            raise AuditFailureError(f"Model set mismatch on {suite} between public counts and audit_summary.json")
+        old_field, raw_field = fleurs_field_map[suite]
+        for name, m_counts in s_models.items():
+            aud_fc = audit["fleurs_cross_rescore"][name]
+            old_pct = _rate_pct([(e, n) for e, n in m_counts["fixed_old"]])
+            raw_pct = _rate_pct([(e, n) for e, n in m_counts["fixed_raw"]])
+            if old_pct != aud_fc[old_field]:
+                raise AuditFailureError(
+                    f"Public count mismatch for {name} {old_field}: {old_pct} != {aud_fc[old_field]}"
+                )
+            if raw_pct != aud_fc[raw_field]:
+                raise AuditFailureError(
+                    f"Public count mismatch for {name} {raw_field}: {raw_pct} != {aud_fc[raw_field]}"
+                )
+            if suite == "fleurs_zh_test":
+                mer_raw_pct = _rate_pct([(e, n) for e, n in m_counts["mer_raw"]])
+                if mer_raw_pct != aud_fc["zh_mer_fixed_raw_pct"]:
+                    raise AuditFailureError(
+                        f"Public count mismatch for {name} zh_mer_fixed_raw_pct: {mer_raw_pct} != {aud_fc['zh_mer_fixed_raw_pct']}"
+                    )
+                sp_flags = m_counts["cjk_spaced_flags"]
+                sp_pct = round(sum(sp_flags) / len(sp_flags) * 100.0, 1)
+                if sp_pct != aud_fc["zh_cjk_spaced_pct"]:
+                    raise AuditFailureError(f"Public count mismatch for {name} zh_cjk_spaced_pct")
+                if sum(m_counts["utf8_replacement_flags"]) != aud_fc["zh_utf8_replacement_count"]:
+                    raise AuditFailureError(f"Public count mismatch for {name} zh_utf8_replacement_count")
+
+    # 2. Verify all ASCEND & FLEURS paired bootstraps (B=5,000)
     for a, b in ASCEND_PAIRS:
         key = f"{a}__vs__{b}"
         ca = [(e, n) for e, n in asc_models[a]["mer"]]
@@ -402,7 +507,6 @@ def verify_public_counts(audit_path: Path, counts_path: Path) -> None:
         if r_all != audit["bootstrap_ascend"][key]["all"] or r_cs != audit["bootstrap_ascend"][key]["true_code_switched"]:
             raise AuditFailureError(f"Public bootstrap mismatch on ASCEND {key}")
 
-    # 2. Verify FLEURS fixed-reference metrics & metric-matched bootstraps (CER for ZH/JA, WER for EN)
     for suite in SUITES[1:]:
         pm = SUITE_PRIMARY_METRIC[suite]
         s_models = pub["suites"][suite]["models"]
@@ -414,6 +518,42 @@ def verify_public_counts(audit_path: Path, counts_path: Path) -> None:
                 res = paired_bootstrap_from_counts(ca, cb, num_bootstrap=num_b, seed=seed, metric=pm).to_dict()
                 if res != audit["bootstrap_fleurs"][suite][key][audit_key]:
                     raise AuditFailureError(f"Public bootstrap mismatch on {suite} {key} ({audit_key})")
+
+    # 3. Verify outlier sensitivity bootstraps (excl idx=949 on ASCEND, excl idx=115 on FLEURS-JA)
+    out_sens = audit.get("outlier_sensitivity", {})
+    if "exp1_vs_exp2_ascend_excl_idx949" in out_sens:
+        c1 = [(e, n) for i, (e, n) in enumerate(asc_models["exp1_attn"]["mer"]) if i != 949]
+        c2 = [(e, n) for i, (e, n) in enumerate(asc_models["exp2_all"]["mer"]) if i != 949]
+        if (
+            paired_bootstrap_from_counts(c1, c2, num_bootstrap=num_b, seed=seed, metric="mer").to_dict()
+            != out_sens["exp1_vs_exp2_ascend_excl_idx949"]["bootstrap_excl_outlier"]
+        ):
+            raise AuditFailureError("Public bootstrap mismatch on exp1_vs_exp2_ascend_excl_idx949")
+    if "exp5b_vs_exp5c_fleurs_ja_excl_idx115" in out_sens:
+        ja_models = pub["suites"]["fleurs_ja_test"]["models"]
+        c5b = [(e, n) for i, (e, n) in enumerate(ja_models["exp5b_reg"]["fixed_raw"]) if i != 115]
+        c5c = [(e, n) for i, (e, n) in enumerate(ja_models["exp5c_raw"]["fixed_raw"]) if i != 115]
+        if (
+            paired_bootstrap_from_counts(c5b, c5c, num_bootstrap=num_b, seed=seed, metric="cer").to_dict()
+            != out_sens["exp5b_vs_exp5c_fleurs_ja_excl_idx115"]["bootstrap_excl_outlier"]
+        ):
+            raise AuditFailureError("Public bootstrap mismatch on exp5b_vs_exp5c_fleurs_ja_excl_idx115")
+
+    return {
+        "verified_from_public_counts": [
+            "metadata (num_bootstrap, seed, opencc_active, input_sha256)",
+            "ascend_strata (all_mer, cjk_only, code_switched MER/CJK/Emb.EN, latin_only WER for all 8 models)",
+            "fleurs_cross_rescore (ZH/JA CER & EN WER under fixed_old & fixed_raw, ZH MER, CJK spacing %, U+FFFD count for all 8 models)",
+            "bootstrap_ascend (all 12 pairs × All & CS-373)",
+            "bootstrap_fleurs (all 3 suites × 3 pairs × fixed_old & fixed_raw)",
+            "outlier_sensitivity bootstraps (excl idx=949 & excl idx=115)",
+        ],
+        "private_predictions_required_for": [
+            "ascend_strata switch_buckets, boundary_errors, dropped_output",
+            "reference_equivalence & fleurs_zh_gloss_sensitivity",
+            "raw text/audio duration alignment",
+        ],
+    }
 
 
 def render_audit_markdown_tables(audit: dict[str, Any]) -> str:
@@ -526,8 +666,16 @@ def main() -> None:
 
     try:
         if args.verify_public:
-            verify_public_counts(audit_out, counts_out)
-            print(f"OK: verified {audit_out.name} offline against {counts_out.name} (all metrics & metric-matched bootstraps match).")
+            coverage = verify_public_counts(audit_out, counts_out)
+            print(
+                f"OK: verified {audit_out.name} offline against {counts_out.name} "
+                f"({len(coverage['verified_from_public_counts'])} field groups verified; "
+                f"{len(coverage['private_predictions_required_for'])} diagnostic groups require private JSONLs)."
+            )
+            for item in coverage["verified_from_public_counts"]:
+                print(f"  [VERIFIED] {item}")
+            for item in coverage["private_predictions_required_for"]:
+                print(f"  [PRIVATE-ONLY] {item}")
             if args.print_tables:
                 print(render_audit_markdown_tables(json.loads(audit_out.read_text(encoding="utf-8"))))
             return

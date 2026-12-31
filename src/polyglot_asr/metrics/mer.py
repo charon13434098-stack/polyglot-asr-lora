@@ -273,9 +273,9 @@ def paired_bootstrap_from_counts(
 
     total_err_a = sum(e for e, _ in counts_a)
     total_err_b = sum(e for e, _ in counts_b)
+    if [n for _, n in counts_a] != [n for _, n in counts_b]:
+        raise ValueError("Paired counts must share identical per-utterance reference units")
     total_ref = sum(n for _, n in counts_a)
-    if total_ref != sum(n for _, n in counts_b):
-        raise ValueError("Paired counts must share identical total reference units")
 
     if not total_ref or num_bootstrap < 1:
         raise ValueError("Bootstrap requires reference tokens and at least one draw")

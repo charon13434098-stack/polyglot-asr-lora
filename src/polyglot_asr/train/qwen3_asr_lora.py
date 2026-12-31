@@ -335,6 +335,11 @@ def train_qwen3_asr_lora(
     if hasattr(train_module, "config"):
         train_module.config.use_cache = False
 
+    # Fix RNG before LoRA weight initialization so paired single-variable ablations share identical init
+    from transformers import set_seed
+
+    set_seed(seed)
+
     lora_config = LoraConfig(
         r=int(peft_cfg.get("r", 32)),
         lora_alpha=int(peft_cfg.get("lora_alpha", 64)),
