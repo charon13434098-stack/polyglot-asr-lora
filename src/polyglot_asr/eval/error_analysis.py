@@ -11,7 +11,11 @@ from pathlib import Path
 import jiwer
 
 from polyglot_asr.metrics.hallucination import detect_hallucination
-from polyglot_asr.metrics.mer import paired_bootstrap_mer_test, tokenize_mixed
+from polyglot_asr.metrics.mer import (
+    DEFAULT_NUM_BOOTSTRAP,
+    paired_bootstrap_mer_test,
+    tokenize_mixed,
+)
 from polyglot_asr.metrics.normalizer import TextNormalizer
 
 BUCKETS = ("0", "1–2", "3+")
@@ -72,7 +76,9 @@ def pair_predictions(a: list[dict], b: list[dict]) -> list[dict]:
             b = [right[k] for k in left]
             break
     if any(x["reference"] != y["reference"] for x, y in zip(a, b)):
-        raise ValueError("Reference mismatch in paired predictions")
+        raise ValueError(
+            "Reference mismatch in paired predictions: both files must use the same split and text column"
+        )
     return b
 
 
@@ -190,7 +196,7 @@ def analyze_predictions(
     b: list[dict] | None = None,
     *,
     top_k=10,
-    bootstrap=1000,
+    bootstrap=DEFAULT_NUM_BOOTSTRAP,
     seed=42,
     normalizer=None,
 ) -> dict:

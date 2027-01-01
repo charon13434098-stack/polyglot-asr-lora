@@ -167,5 +167,5 @@ def test_zero_token_draws_excluded():
     stats = report["bootstrap"]
     assert 0 < stats["valid_bootstrap_draws"] < stats["num_bootstrap"] == 100
     assert stats["ci95_diff_pct"] == [100, 200]
-    assert stats["p_value"] == 0
+    assert stats["p_value"] == round(2 / (stats["valid_bootstrap_draws"] + 1), 4)
     assert f"{stats['valid_bootstrap_draws']}/100 valid" in markdown(report)

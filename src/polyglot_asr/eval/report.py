@@ -20,30 +20,25 @@ def save_eval_summary(summary: dict[str, Any], output_dir: str | Path) -> tuple[
 
 
 def _fmt_pct(suite_data: dict[str, Any] | None, key: str) -> str:
-    if not suite_data:
+    """Strict score, followed by the format-neutral score in parentheses when it was recorded."""
+    if not suite_data or suite_data.get(key) is None:
         return "—"
-    val = suite_data.get(key)
-    if val is None:
-        return "—"
-    return f"{val:.2f}%"
+    text = f"{suite_data[key]:.2f}%"
+    format_neutral = (suite_data.get("format_neutral") or {}).get(key)
+    return text if format_neutral is None else f"{text} ({format_neutral:.2f}%)"
 
 
-def _fmt_rtf(suites: dict[str, Any]) -> str:
-    rtfs = [s["rtf"] for s in suites.values() if isinstance(s, dict) and s.get("rtf") is not None]
-    if not rtfs:
+def _fmt_pooled(suites: dict[str, Any], key: str, weight_key: str, spec: str, unit: str = "") -> str:
+    """Average a rate over suites, weighted by its denominator; a plain mean is marked with †."""
+    rows = [s for s in suites.values() if isinstance(s, dict) and s.get(key) is not None]
+    if not rows:
         return "—"
-    return f"{sum(rtfs) / len(rtfs):.4f}"
-
-
-def _fmt_halluc(suites: dict[str, Any]) -> str:
-    vals = [
-        s["hallucination_pct"]
-        for s in suites.values()
-        if isinstance(s, dict) and s.get("hallucination_pct") is not None
-    ]
-    if not vals:
-        return "—"
-    return f"{sum(vals) / len(vals):.2f}%"
+    weights = [row.get(weight_key) for row in rows]
+    marker = ""
+    if not all(weights):
+        weights, marker = [1] * len(rows), "†"
+    value = sum(row[key] * weight for row, weight in zip(rows, weights)) / sum(weights)
+    return f"{value:{spec}}{unit}{marker}"
 
 
 def _fmt_script_pair(suite_data: dict[str, Any] | None) -> str:
@@ -60,28 +55,39 @@ def _fmt_script_pair(suite_data: dict[str, Any] | None) -> str:
 
 def build_comparison_markdown(summaries: list[dict[str, Any]]) -> str:
     """Render a unified comparison table across one or more evaluation summary dicts."""
+    models = [item for summary in summaries for item in summary.get("results", {}).items()]
+    columns = [
+        ("ASCEND MER ↓", lambda s: _fmt_pct(s.get("ascend_test"), "mer_pct")),
+        ("ASCEND CJK/EN ↓", lambda s: _fmt_script_pair(s.get("ascend_test"))),
+        ("FLEURS-ZH CER ↓", lambda s: _fmt_pct(s.get("fleurs_zh_test"), "cer_pct")),
+        ("FLEURS-JA CER ↓", lambda s: _fmt_pct(s.get("fleurs_ja_test"), "cer_pct")),
+        ("FLEURS-EN WER ↓", lambda s: _fmt_pct(s.get("fleurs_en_test"), "wer_pct")),
+        ("Halluc. ↓", lambda s: _fmt_pooled(s, "hallucination_pct", "num_samples", ".2f", "%")),
+        ("RTF ↓", lambda s: _fmt_pooled(s, "rtf", "audio_duration_sec", ".4f")),
+    ]
+    if any("switchlingua_jpn_test" in suites for _, suites in models):
+        columns.insert(2, ("SwitchLingua-JP MER ↓", lambda s: _fmt_pct(s.get("switchlingua_jpn_test"), "mer_pct")))
+
     lines = [
         "# Polyglot ASR Evaluation Results",
         "",
-        "| Model / Experiment | ASCEND MER ↓ | ASCEND CJK/EN ↓ | SwitchLingua-JP MER ↓ | FLEURS-ZH CER ↓ | FLEURS-JA CER ↓ | FLEURS-EN WER ↓ | Avg Halluc. ↓ | Avg RTF ↓ |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Model / Experiment | " + " | ".join(title for title, _ in columns) + " |",
+        "| :--- |" + " :---: |" * len(columns),
     ]
+    for model_name, suites in models:
+        lines.append(f"| `{model_name}` | " + " | ".join(render(suites) for _, render in columns) + " |")
 
-    for summary in summaries:
-        for model_name, suites in summary.get("results", {}).items():
-            row = [
-                f"`{model_name}`",
-                _fmt_pct(suites.get("ascend_test"), "mer_pct"),
-                _fmt_script_pair(suites.get("ascend_test")),
-                _fmt_pct(suites.get("switchlingua_jpn_test"), "mer_pct"),
-                _fmt_pct(suites.get("fleurs_zh_test"), "cer_pct"),
-                _fmt_pct(suites.get("fleurs_ja_test"), "cer_pct"),
-                _fmt_pct(suites.get("fleurs_en_test"), "wer_pct"),
-                _fmt_halluc(suites),
-                _fmt_rtf(suites),
-            ]
-            lines.append("| " + " | ".join(row) + " |")
-
+    lines += [
+        "",
+        "Scores in parentheses use the format-neutral normalizer. Hallucination rate and RTF are pooled over suites.",
+    ]
+    if any("†" in line for line in lines):
+        lines.append("† Plain mean over suites: this summary did not record the totals needed for pooling.")
+    lines += [
+        f"Skipped suite `{name}`: {reason}."
+        for summary in summaries
+        for name, reason in summary.get("skipped_suites", {}).items()
+    ]
     lines.append("")
     return "\n".join(lines)
 

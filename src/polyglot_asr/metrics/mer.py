@@ -5,12 +5,18 @@ from __future__ import annotations
 import random
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import jiwer
+import numpy as np
 
 from polyglot_asr.metrics.hallucination import detect_hallucination
 from polyglot_asr.metrics.normalizer import TextNormalizer
+
+# Shared by the CLI, the error-analysis report, and the archived audit so that published
+# intervals and ad-hoc comparisons use the same number of resamples by default.
+DEFAULT_NUM_BOOTSTRAP = 5000
 
 # Match either:
 # 1) A single CJK Han / Hiragana / Katakana / iteration mark (`々`) / prolonged sound mark character
@@ -36,8 +42,8 @@ def split_tokens_by_script(tokens: list[str]) -> tuple[list[str], list[str]]:
     return cjk, latin
 
 
-def _utterance_error_counts(ref_toks: list[str], hyp_toks: list[str]) -> tuple[int, int, int, int]:
-    """Return (S, D, I, N) for a single utterance."""
+def edit_counts(ref_toks: list[str], hyp_toks: list[str]) -> tuple[int, int, int, int]:
+    """Return (substitutions, deletions, insertions, reference units) for a single utterance."""
     if not ref_toks:
         return 0, 0, len(hyp_toks), 0
     if not hyp_toks:
@@ -56,7 +62,7 @@ def _corpus_error_counts(
     total_i = 0
     total_n = 0
     for ref_toks, hyp_toks in zip(ref_token_lists, hyp_token_lists):
-        s, d, i, n = _utterance_error_counts(ref_toks, hyp_toks)
+        s, d, i, n = edit_counts(ref_toks, hyp_toks)
         total_s += s
         total_d += d
         total_i += i
@@ -213,7 +219,6 @@ class BootstrapResult:
     valid_bootstrap_draws: int
     metric: str = "mer"
     zero_crossing_draws: int = 0
-    mc_upper95_p: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,12 +232,24 @@ class BootstrapResult:
             "ci95_diff_pct": [round(self.ci95_low * 100.0, 2), round(self.ci95_high * 100.0, 2)],
             "p_value": round(self.p_value, 4),
             "zero_crossing_draws": self.zero_crossing_draws,
-            "mc_upper95_p": round(self.mc_upper95_p, 5),
             "significant_p05": self.significant,
             "num_samples": self.num_samples,
             "num_bootstrap": self.num_bootstrap,
             "valid_bootstrap_draws": self.valid_bootstrap_draws,
         }
+
+
+def metric_units(text: str, metric: str, normalizer: TextNormalizer | None = None) -> list[str]:
+    """Split a transcript into the units scored by MER, CER (characters), or WER (words)."""
+    norm = normalizer or TextNormalizer()
+    m = metric.lower()
+    if m == "mer":
+        return tokenize_mixed(text, norm)
+    if m == "cer":
+        return list(norm(text).replace(" ", ""))
+    if m == "wer":
+        return norm(text).split()
+    raise ValueError(f"Unsupported metric '{metric}'. Expected one of: mer, cer, wer.")
 
 
 def utterance_metric_counts(
@@ -243,90 +260,91 @@ def utterance_metric_counts(
 ) -> tuple[int, int]:
     """Return per-utterance (edit_errors, ref_units) for MER, CER, or WER."""
     norm = normalizer or TextNormalizer()
-    m = metric.lower()
-    if m == "mer":
-        rt = tokenize_mixed(reference, norm)
-        ht = tokenize_mixed(hypothesis, norm)
-    elif m == "cer":
-        rt = list(norm(reference).replace(" ", ""))
-        ht = list(norm(hypothesis).replace(" ", ""))
-    elif m == "wer":
-        rt = norm(reference).split()
-        ht = norm(hypothesis).split()
-    else:
-        raise ValueError(f"Unsupported metric '{metric}'. Expected one of: mer, cer, wer.")
-    s, d, i, n = _utterance_error_counts(rt, ht)
+    s, d, i, n = edit_counts(metric_units(reference, metric, norm), metric_units(hypothesis, metric, norm))
     return s + d + i, n
+
+
+@lru_cache(maxsize=4)
+def _resample_weights(n_utt: int, num_bootstrap: int, seed: int) -> np.ndarray:
+    """Return a (num_bootstrap, n_utt) matrix of how often each utterance is drawn per resample.
+
+    The draws are exactly those of ``random.Random(seed).randrange(n_utt)`` called
+    ``num_bootstrap * n_utt`` times. CPython implements ``randrange`` by rejection sampling on
+    the top bits of 32-bit Mersenne Twister outputs, so the same stream is replayed through
+    NumPy's MT19937 to stay reproducible without a Python-level inner loop.
+    """
+    _, internal, _ = random.Random(seed).getstate()
+    bit_generator = np.random.MT19937()
+    state = bit_generator.state
+    state["state"] = {"key": np.array(internal[:-1], dtype=np.uint32), "pos": internal[-1]}
+    bit_generator.state = state
+
+    bits = n_utt.bit_length()
+    needed = num_bootstrap * n_utt
+    accepted: list[np.ndarray] = []
+    have = 0
+    while have < needed:
+        raw = bit_generator.random_raw(max(1024, 2 * (needed - have))) >> np.uint64(32 - bits)
+        kept = raw[raw < n_utt].astype(np.int64)
+        accepted.append(kept)
+        have += kept.size
+    draws = np.concatenate(accepted)[:needed]
+    rows = np.repeat(np.arange(num_bootstrap, dtype=np.int64), n_utt)
+    weights = np.bincount(rows * n_utt + draws, minlength=needed).reshape(num_bootstrap, n_utt)
+    weights = weights.astype(np.int32)
+    weights.setflags(write=False)
+    return weights
 
 
 def paired_bootstrap_from_counts(
     counts_a: list[tuple[int, int]],
     counts_b: list[tuple[int, int]],
-    num_bootstrap: int = 1000,
+    num_bootstrap: int = DEFAULT_NUM_BOOTSTRAP,
     seed: int = 42,
     metric: str = "mer",
 ) -> BootstrapResult:
-    """Paired bootstrap over precomputed per-utterance (errors, ref_units) pairs."""
+    """Paired utterance-level bootstrap over precomputed per-utterance (errors, ref_units) pairs.
+
+    The two-sided p-value is ``min(1, 2 * (k + 1) / (B + 1))`` where ``k`` is the number of
+    resamples on the minority side of zero. The ``+ 1`` terms keep a finite simulation from
+    reporting an impossible ``p = 0``: with B = 5000 and no crossing the result is 0.0004.
+    """
     n_utt = len(counts_a)
     if n_utt == 0 or len(counts_b) != n_utt:
         raise ValueError("counts_a and counts_b must be non-empty and equal length")
 
-    total_err_a = sum(e for e, _ in counts_a)
-    total_err_b = sum(e for e, _ in counts_b)
+    err_a = np.array([e for e, _ in counts_a], dtype=np.int64)
+    err_b = np.array([e for e, _ in counts_b], dtype=np.int64)
+    ref_units = np.array([n for _, n in counts_a], dtype=np.int64)
     if [n for _, n in counts_a] != [n for _, n in counts_b]:
         raise ValueError("Paired counts must share identical per-utterance reference units")
-    total_ref = sum(n for _, n in counts_a)
+    total_ref = int(ref_units.sum())
 
     if not total_ref or num_bootstrap < 1:
         raise ValueError("Bootstrap requires reference tokens and at least one draw")
-    val_a = total_err_a / total_ref
-    val_b = total_err_b / total_ref
-    observed_diff = val_b - val_a
+    val_a = int(err_a.sum()) / total_ref
+    val_b = int(err_b.sum()) / total_ref
     rel_red = ((val_a - val_b) / val_a * 100.0) if val_a > 0 else 0.0
 
-    rng = random.Random(seed)
-    diffs: list[float] = []
-    ge_zero = 0
-    le_zero = 0
-
-    for _ in range(num_bootstrap):
-        err_a = 0
-        err_b = 0
-        ref_n = 0
-        for _ in range(n_utt):
-            idx = rng.randrange(n_utt)
-            ea, na = counts_a[idx]
-            eb, _ = counts_b[idx]
-            err_a += ea
-            err_b += eb
-            ref_n += na
-        if not ref_n:
-            continue
-        d = (err_b - err_a) / ref_n
-        diffs.append(d)
-        if d >= 0.0:
-            ge_zero += 1
-        if d <= 0.0:
-            le_zero += 1
-
-    valid = len(diffs)
+    weights = _resample_weights(n_utt, num_bootstrap, seed)
+    boot_ref = weights @ ref_units
+    boot_delta = weights @ (err_b - err_a)
+    has_ref = boot_ref > 0
+    valid = int(has_ref.sum())
     if not valid:
         raise ValueError("No valid bootstrap draws with reference tokens. Increase --bootstrap.")
-    diffs.sort()
-    ci_low = diffs[int(0.025 * valid)]
-    ci_high = diffs[min(int(0.975 * valid), valid - 1)]
-    crossings = min(ge_zero, le_zero)
-    p_value = min(1.0, 2.0 * (crossings / valid))
-    # One-sided 95% Monte Carlo upper bound on two-sided crossing rate when crossings == 0
-    mc_upper95 = min(1.0, 2.0 * (1.0 - 0.05 ** (1.0 / valid))) if crossings == 0 else p_value
+    diffs = np.sort(boot_delta[has_ref] / boot_ref[has_ref])
+
+    crossings = int(min((diffs >= 0.0).sum(), (diffs <= 0.0).sum()))
+    p_value = min(1.0, 2.0 * (crossings + 1) / (valid + 1))
 
     return BootstrapResult(
         mer_a=val_a,
         mer_b=val_b,
-        diff_b_minus_a=observed_diff,
+        diff_b_minus_a=val_b - val_a,
         relative_reduction_pct=rel_red,
-        ci95_low=ci_low,
-        ci95_high=ci_high,
+        ci95_low=float(diffs[int(0.025 * valid)]),
+        ci95_high=float(diffs[min(int(0.975 * valid), valid - 1)]),
         p_value=p_value,
         significant=p_value < 0.05,
         num_samples=n_utt,
@@ -334,7 +352,6 @@ def paired_bootstrap_from_counts(
         valid_bootstrap_draws=valid,
         metric=metric.lower(),
         zero_crossing_draws=crossings,
-        mc_upper95_p=mc_upper95,
     )
 
 
@@ -343,7 +360,7 @@ def paired_bootstrap_metric_test(
     hypotheses_a: list[str],
     hypotheses_b: list[str],
     metric: str = "mer",
-    num_bootstrap: int = 1000,
+    num_bootstrap: int = DEFAULT_NUM_BOOTSTRAP,
     seed: int = 42,
     normalizer: TextNormalizer | None = None,
 ) -> BootstrapResult:
@@ -362,7 +379,7 @@ def paired_bootstrap_mer_test(
     references: list[str],
     hypotheses_a: list[str],
     hypotheses_b: list[str],
-    num_bootstrap: int = 1000,
+    num_bootstrap: int = DEFAULT_NUM_BOOTSTRAP,
     seed: int = 42,
     normalizer: TextNormalizer | None = None,
 ) -> BootstrapResult:
@@ -459,7 +476,7 @@ def evaluate_predictions(
         if h_res.has_repetition_loop:
             loops += 1
 
-        ss, dd, ii, nn = _utterance_error_counts(r_toks, h_toks)
+        ss, dd, ii, nn = edit_counts(r_toks, h_toks)
         sample_mer = ((ss + dd + ii) / nn) if nn > 0 else (0.0 if ii == 0 else 1.0)
         per_sample.append(
             {

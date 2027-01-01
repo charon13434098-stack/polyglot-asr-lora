@@ -1,5 +1,8 @@
 # Unified dataset specifications for polyglot-asr-lora
 # All audio is standardized to 16 kHz mono float32 at load time.
+#
+# An entry may pin `revision` to a Hub commit. None is pinned here: the archived runs read each
+# dataset's default branch and did not record its commit.
 
 sampling_rate: 16000
 min_duration_sec: 0.5
@@ -40,13 +43,19 @@ datasets:
     max_eval_samples: 500
     gated: true
 
-  fleurs_zh:
+  # FLEURS ships two transcripts of every recording.
+  # * raw_transcription (fleurs_zh / fleurs_ja / fleurs_en): natural text with punctuation and casing.
+  # * transcription (the *_spaced entries below): normalized text. In Mandarin it puts a space between
+  #   characters; in Japanese it mostly replaces punctuation with a space; in English it is lowercased
+  #   without punctuation.
+  # exp2, exp3, exp5, and exp5b replayed `transcription`; exp5c replayed `raw_transcription`.
+  # Likely mechanism for the Mandarin regressions: spaces between characters change how the tokenizer
+  # splits Chinese and teach the model to emit them. This was not isolated from other factors.
+  fleurs_zh: &fleurs_zh
     hf_id: "google/fleurs"
     config: "cmn_hans_cn"
     description: "FLEURS Mandarin Chinese monolingual regression & replay set"
     role: "monolingual_zh"
-    # IMPORTANT: Use raw_transcription (natural continuous Chinese with punctuation), NOT `transcription`,
-    # which inserts spaces between every Chinese character (98.3% of utterances) and shatters BPE LM priors.
     text_column: "raw_transcription"
     audio_column: "audio"
     splits:
@@ -56,12 +65,11 @@ datasets:
     max_eval_samples: 350
     gated: false
 
-  fleurs_ja:
+  fleurs_ja: &fleurs_ja
     hf_id: "google/fleurs"
     config: "ja_jp"
     description: "FLEURS Japanese monolingual regression & replay set"
     role: "monolingual_ja"
-    # Use raw_transcription to preserve natural Japanese punctuation instead of space-delimited normalization
     text_column: "raw_transcription"
     audio_column: "audio"
     splits:
@@ -71,12 +79,11 @@ datasets:
     max_eval_samples: 350
     gated: false
 
-  fleurs_en:
+  fleurs_en: &fleurs_en
     hf_id: "google/fleurs"
     config: "en_us"
     description: "FLEURS English monolingual regression & replay set"
     role: "monolingual_en"
-    # Use raw_transcription to preserve natural casing & punctuation during SFT/LoRA replay
     text_column: "raw_transcription"
     audio_column: "audio"
     splits:
@@ -85,3 +92,15 @@ datasets:
       test: "test"
     max_eval_samples: 350
     gated: false
+
+  fleurs_zh_spaced:
+    <<: *fleurs_zh
+    text_column: "transcription"
+
+  fleurs_ja_spaced:
+    <<: *fleurs_ja
+    text_column: "transcription"
+
+  fleurs_en_spaced:
+    <<: *fleurs_en
+    text_column: "transcription"

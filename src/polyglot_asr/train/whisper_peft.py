@@ -2,31 +2,50 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from pathlib import Path
 from typing import Any
 
-from polyglot_asr.config import resolve_datasets_config
+from polyglot_asr.config import resolve_datasets_config, validate_train_config
 from polyglot_asr.data.collator import DataCollatorSpeechSeq2SeqWithPadding
+from polyglot_asr.data.languages import utterance_language
 from polyglot_asr.data.loaders import load_asr_split
-from polyglot_asr.data.mixer import build_mixed_train_dataset
+from polyglot_asr.data.mixer import build_mixed_train_dataset, summarize_sources
 from polyglot_asr.metrics.mer import compute_mer
 from polyglot_asr.metrics.normalizer import TextNormalizer
+from polyglot_asr.train.summary import write_train_summary
 
 logger = logging.getLogger(__name__)
 
+# What the decoder is taught to emit before the transcript:
+# * language_task: <|startoftranscript|><|zh|><|transcribe|><|notimestamps|>, the prompt Whisper is
+#   decoded with at evaluation time.
+# * sot_notimestamps: <|startoftranscript|><|notimestamps|>, without language or task. The archived
+#   runs exp1-exp3 were trained this way; their effect on accuracy was not measured separately.
+DECODER_PREFIXES = ("language_task", "sot_notimestamps")
 
-def _resolve_dtype(name: str):
-    import torch
 
-    return {
-        "bfloat16": torch.bfloat16,
-        "bf16": torch.bfloat16,
-        "float16": torch.float16,
-        "fp16": torch.float16,
-        "float32": torch.float32,
-    }.get(name.lower(), torch.bfloat16)
+def encode_labels(
+    tokenizer,
+    texts: list[str],
+    sources: list[str],
+    decoder_prefix: str,
+    max_length: int,
+) -> list[list[int]]:
+    """Tokenize transcripts behind the decoder prefix selected by ``model.decoder_prefix``."""
+    if decoder_prefix == "sot_notimestamps":
+        return tokenizer(texts, truncation=True, max_length=max_length).input_ids
+    if decoder_prefix != "language_task":
+        raise ValueError(f"Unknown decoder_prefix {decoder_prefix!r}; use one of {DECODER_PREFIXES}")
+    labels = []
+    for text, source in zip(texts, sources):
+        tokenizer.set_prefix_tokens(
+            language=utterance_language(source, text), task="transcribe", predict_timestamps=False
+        )
+        labels.append(tokenizer(text, truncation=True, max_length=max_length).input_ids)
+    return labels
 
 
 def _prepare_adapter(model, config, output_dir: Path, resume_from_checkpoint):
@@ -104,6 +123,8 @@ def train_whisper_peft(
     datasets_cfg: dict[str, Any] | None = None,
 ) -> Path:
     """Train a Whisper PEFT adapter (LoRA / DoRA / PiSSA) from a YAML config dict."""
+    validate_train_config(cfg, "whisper")
+
     import torch
     from peft import LoraConfig
     from transformers import (
@@ -111,6 +132,7 @@ def train_whisper_peft(
         Seq2SeqTrainingArguments,
         WhisperForConditionalGeneration,
         WhisperProcessor,
+        set_seed,
     )
 
     ds_cfg = datasets_cfg or resolve_datasets_config()
@@ -121,6 +143,9 @@ def train_whisper_peft(
 
     seed = int(train_cfg.get("seed", 42))
     base_model_id = model_cfg["base_model_id"]
+    decoder_prefix = str(model_cfg.get("decoder_prefix", "language_task"))
+    if decoder_prefix not in DECODER_PREFIXES:
+        raise ValueError(f"Unknown decoder_prefix {decoder_prefix!r}; use one of {DECODER_PREFIXES}")
 
     output_dir = Path(train_cfg["output_dir"])
     if smoke_test:
@@ -174,6 +199,8 @@ def train_whisper_peft(
         use_dora=bool(peft_cfg.get("use_dora", False)),
         init_lora_weights=peft_cfg.get("init_lora_weights", True),
     )
+    # The Trainer seeds only when it is constructed, which is after the adapter weights are drawn.
+    set_seed(seed)
     model, initial_adapter = _prepare_adapter(
         model, lora_config, output_dir, resume_from_checkpoint
     )
@@ -193,9 +220,20 @@ def train_whisper_peft(
         max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
         seed=seed,
         datasets_cfg=ds_cfg,
+        strip_unk_labels=bool(data_cfg.get("strip_unk_labels", True)),
     )
+    replay_names = [spec["dataset"] for spec in data_cfg.get("replay_sources") or []]
+    train_data = summarize_sources(train_ds, ds_cfg, replay_sources=replay_names)
+    eval_data = summarize_sources(eval_ds, ds_cfg)
 
     max_label_length = int(data_cfg.get("max_label_length", 256))
+    # encode_labels changes the tokenizer's prefix per utterance; the copy keeps the saved processor as loaded.
+    label_tokenizer = copy.deepcopy(processor.tokenizer)
+    example_ids = encode_labels(
+        label_tokenizer, ["test"], [next(iter(train_data["sources"]))], decoder_prefix, max_label_length
+    )[0]
+    label_example = processor.tokenizer.convert_ids_to_tokens(example_ids)
+    logger.info("Training labels look like %s (decoder_prefix=%s)", label_example, decoder_prefix)
 
     # On-the-fly transform avoids writing gigabytes of log-Mel spectrograms to Colab disk
     def _transform_batch(batch: dict[str, Any]) -> dict[str, Any]:
@@ -204,11 +242,9 @@ def train_whisper_peft(
             arrays,
             sampling_rate=16000,
         ).input_features
-        labels = processor.tokenizer(
-            batch["text"],
-            truncation=True,
-            max_length=max_label_length,
-        ).input_ids
+        labels = encode_labels(
+            label_tokenizer, batch["text"], batch["source"], decoder_prefix, max_label_length
+        )
         return {"input_features": feats, "labels": labels}
 
     train_ds = train_ds.with_transform(_transform_batch)
@@ -291,17 +327,23 @@ def train_whisper_peft(
     _save_adapter(model, adapter_dir, initial_adapter)
     processor.save_pretrained(adapter_dir)
 
-    meta = {
-        "experiment_name": cfg.get("experiment_name"),
-        "smoke_test": smoke_test,
-        "train_runtime_sec": round(train_result.metrics.get("train_runtime", 0.0), 2),
-        "train_loss": train_result.metrics.get("train_loss"),
-        "best_metric_mer_pct": trainer.state.best_metric,
-        "adapter_dir": str(adapter_dir),
-    }
-    (output_dir / "train_summary.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    write_train_summary(
+        output_dir,
+        cfg=cfg,
+        seed=seed,
+        smoke_test=smoke_test,
+        resume_from_checkpoint=resume_from_checkpoint,
+        train_data=train_data,
+        eval_data=eval_data,
+        state=trainer.state,
+        metrics=train_result.metrics,
+        details={
+            "decoder_prefix": decoder_prefix,
+            "label_example": label_example,
+            "best_model_checkpoint": trainer.state.best_model_checkpoint,
+            "best_metric_mer_pct": trainer.state.best_metric,
+            "adapter_dir": str(adapter_dir),
+        },
     )
     logger.info("Saved best adapter to %s (best MER=%.2f%%)", adapter_dir, trainer.state.best_metric or -1.0)
     return adapter_dir

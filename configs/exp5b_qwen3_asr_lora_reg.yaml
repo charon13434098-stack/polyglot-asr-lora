@@ -3,7 +3,6 @@ description: "Regularized Qwen3-ASR-0.6B LoRA: official 2e-5 LR, lower rank r=16
 
 model:
   base_model_id: "Qwen/Qwen3-ASR-0.6B"
-  dtype: "bfloat16"
 
 peft:
   method: "lora"
@@ -12,39 +11,38 @@ peft:
   lora_dropout: 0.05
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
   use_dora: false
-  init_lora_weights: true
 
 data:
   train_sources:
     - dataset: "ascend"
       split: "train"
-      weight: 1.0
     - dataset: "switchlingua_jpn"
       split: "train"
-      weight: 1.0
-      optional: true
+      optional: true  # Gated and skipped: no Japanese-English recordings were used
+  strip_unk_labels: false  # As trained: labels kept ASCEND's literal [UNK] markers
   eval_dataset: "ascend"
   eval_split: "validation"
   max_eval_samples: 400
-  # Joint validation set (validation splits only, zero test leakage) so best-checkpoint selection protects ZH/JA/EN
+  # Checkpoint selection uses validation splits only. The recipe itself was designed after exp5's
+  # FLEURS test scores were known.
   eval_replay_sources:
-    - dataset: "fleurs_zh"
+    - dataset: "fleurs_zh_spaced"
       split: "validation"
       max_samples: 100
-    - dataset: "fleurs_ja"
+    - dataset: "fleurs_ja_spaced"
       split: "validation"
       max_samples: 100
-    - dataset: "fleurs_en"
+    - dataset: "fleurs_en_spaced"
       split: "validation"
       max_samples: 100
-  # 25% balanced monolingual replay to counter thinker prior drift on ZH/JA
+  # 25% of utterances, roughly 59% of audio time
   replay_ratio: 0.25
   replay_sources:
-    - dataset: "fleurs_zh"
+    - dataset: "fleurs_zh_spaced"
       split: "train"
-    - dataset: "fleurs_ja"
+    - dataset: "fleurs_ja_spaced"
       split: "train"
-    - dataset: "fleurs_en"
+    - dataset: "fleurs_en_spaced"
       split: "train"
   manifest_dir: "data/qwen3_manifests_reg"
 

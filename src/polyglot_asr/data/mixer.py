@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from polyglot_asr.config import resolve_datasets_config
 from polyglot_asr.data.loaders import load_asr_split
 
 logger = logging.getLogger(__name__)
@@ -36,9 +39,14 @@ def build_mixed_train_dataset(
     smoke_test_samples: int | None = None,
     datasets_cfg: dict[str, Any] | None = None,
 ):
-    """Build combined code-switching + monolingual replay training dataset."""
+    """Build combined code-switching + monolingual replay training dataset.
+
+    A source that cannot be loaded or has no usable utterance is an error unless its entry says
+    ``optional: true``, so a run never trains without its replay data by accident.
+    """
     from datasets import concatenate_datasets
 
+    strip_unk_labels = bool(data_cfg.get("strip_unk_labels", True))
     primary_parts = []
     for src in data_cfg.get("train_sources", []):
         ds = load_asr_split(
@@ -48,6 +56,7 @@ def build_mixed_train_dataset(
             seed=seed,
             optional=bool(src.get("optional", False)),
             datasets_cfg=datasets_cfg,
+            strip_unk_labels=strip_unk_labels,
         )
         if ds is not None and len(ds) > 0:
             logger.info("Loaded primary train source '%s': %d samples", src["dataset"], len(ds))
@@ -75,8 +84,9 @@ def build_mixed_train_dataset(
             split=spec.get("split", "train"),
             max_samples=target_n,
             seed=seed,
-            optional=bool(spec.get("optional", True)),
+            optional=bool(spec.get("optional", False)),
             datasets_cfg=datasets_cfg,
+            strip_unk_labels=strip_unk_labels,
         )
         if ds is not None and len(ds) > 0:
             logger.info(
@@ -87,9 +97,58 @@ def build_mixed_train_dataset(
             )
             replay_parts.append(ds)
 
+    replay_count = sum(len(part) for part in replay_parts)
+    achieved = replay_count / (len(combined_primary) + replay_count)
+    if abs(achieved - replay_ratio) > 0.01:
+        logger.warning("Replay share is %.2f%%, not the configured %.2f%%", achieved * 100, replay_ratio * 100)
+
     all_parts = [combined_primary, *replay_parts]
     mixed = concatenate_datasets(all_parts) if len(all_parts) > 1 else combined_primary
     return mixed.shuffle(seed=seed)
+
+
+def summarize_sources(
+    dataset,
+    datasets_cfg: dict[str, Any] | None = None,
+    replay_sources: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Count utterances and audio seconds per source, with the label column each one was read from.
+
+    Call this before ``with_transform``, which replaces the metadata columns read here.
+    """
+    entries = (datasets_cfg or resolve_datasets_config()).get("datasets") or {}
+    counts: Counter[str] = Counter()
+    seconds: Counter[str] = Counter()
+    for source, duration in zip(dataset["source"], dataset["duration"]):
+        counts[source] += 1
+        seconds[source] += float(duration or 0.0)
+    total_count, total_seconds = sum(counts.values()), sum(seconds.values())
+
+    def _share(part: float, whole: float) -> float | None:
+        return round(100.0 * part / whole, 2) if whole else None
+
+    summary: dict[str, Any] = {
+        "num_samples": total_count,
+        "duration_sec": round(total_seconds, 1),
+        "sources": {},
+    }
+    for source, count in sorted(counts.items()):
+        entry = entries.get(source) or {}
+        summary["sources"][source] = {
+            "num_samples": count,
+            "samples_share_pct": _share(count, total_count),
+            "duration_sec": round(seconds[source], 1),
+            "duration_share_pct": _share(seconds[source], total_seconds),
+            "hf_id": entry.get("hf_id"),
+            "hf_config": entry.get("config"),
+            "hf_revision": entry.get("revision"),
+            "text_column": entry.get("text_column"),
+        }
+    replay = set(replay_sources)
+    if replay:
+        summary["replay_samples_share_pct"] = _share(sum(counts[s] for s in replay), total_count)
+        summary["replay_duration_share_pct"] = _share(sum(seconds[s] for s in replay), total_seconds)
+    return summary
 
 
 def export_jsonl_manifest(

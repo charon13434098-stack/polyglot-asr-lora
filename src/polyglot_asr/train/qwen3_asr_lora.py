@@ -2,48 +2,37 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from polyglot_asr.config import resolve_datasets_config
+from polyglot_asr.config import resolve_datasets_config, validate_train_config
+from polyglot_asr.data.languages import utterance_language
 from polyglot_asr.data.loaders import load_asr_split
-from polyglot_asr.data.mixer import build_mixed_train_dataset, export_jsonl_manifest
-from polyglot_asr.metrics.mer import split_tokens_by_script, tokenize_mixed
+from polyglot_asr.data.mixer import (
+    build_mixed_train_dataset,
+    export_jsonl_manifest,
+    summarize_sources,
+)
+from polyglot_asr.train.summary import write_train_summary
 
 logger = logging.getLogger(__name__)
 
-# Map our standardized dataset source names to Qwen3-ASR's native language prefix
-_SOURCE_TO_QWEN_LANG = {
-    "ascend": "Chinese",
-    "switchlingua_zho": "Chinese",
-    "fleurs_zh": "Chinese",
-    "switchlingua_jpn": "Japanese",
-    "fleurs_ja": "Japanese",
-    "fleurs_en": "English",
-}
-
-
-_CODE_SWITCH_SOURCES = {"ascend", "switchlingua_zho", "switchlingua_jpn"}
+# Language names in Qwen3-ASR's target prefix
+_QWEN_LANGUAGE_NAMES = {"zh": "Chinese", "ja": "Japanese", "en": "English"}
 
 
 def format_qwen3_target(text: str, source: str = "ascend") -> str:
     """Format target text using Qwen3-ASR's `language <Lang><asr_text>...` protocol.
 
-    For mixed-language corpora (e.g., ASCEND, where ~23.8% of train utterances are pure English),
-    pure-Latin utterances receive `language English` instead of conflicting `language Chinese`.
+    The language is the source's own, except that purely English utterances of a code-switching
+    corpus are labelled `language English`.
     """
     clean = str(text or "").strip()
     if "<asr_text>" in clean:
         return clean
-    lang = _SOURCE_TO_QWEN_LANG.get(source, "Chinese")
-    if source in _CODE_SWITCH_SOURCES:
-        cjk, latin = split_tokens_by_script(tokenize_mixed(clean))
-        if latin and not cjk:
-            lang = "English"
-    return f"language {lang}<asr_text>{clean}"
+    return f"language {_QWEN_LANGUAGE_NAMES[utterance_language(source, clean)]}<asr_text>{clean}"
 
 
 @dataclass
@@ -165,16 +154,20 @@ class Qwen3ASRLoRACollator:
 
 
 def _load_qwen3_model_and_processor(base_model_id: str, dtype):
-    """Load Qwen3-ASR via official qwen_asr package first, with safe lazy transformers fallback."""
+    """Load Qwen3-ASR and return (model, processor, name of the loader that worked).
+
+    The official qwen_asr package comes first; the archived exp5c log shows that path. The others
+    are fallbacks that no archived run used, so taking one is logged as a warning.
+    """
     # Path 1: Official qwen_asr package (verified working in Stage 1 on Colab)
     try:
         from qwen_asr import Qwen3ASRModel
 
         asr = Qwen3ASRModel.from_pretrained(base_model_id, dtype=dtype)
         logger.info("Loaded Qwen3-ASR via qwen_asr.Qwen3ASRModel")
-        return asr.model, asr.processor
+        return asr.model, asr.processor, "qwen_asr.Qwen3ASRModel"
     except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
-        logger.info("qwen_asr.Qwen3ASRModel unavailable (%s); trying transformers_backend.", exc)
+        logger.warning("qwen_asr.Qwen3ASRModel unavailable (%s); trying transformers_backend.", exc)
 
     # Path 2: qwen_asr transformers_backend classes directly
     try:
@@ -186,9 +179,9 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
         processor = Qwen3ASRProcessor.from_pretrained(base_model_id)
         model = Qwen3ASRForConditionalGeneration.from_pretrained(base_model_id, torch_dtype=dtype)
         logger.info("Loaded Qwen3-ASR via qwen_asr.core.transformers_backend")
-        return model, processor
+        return model, processor, "qwen_asr.core.transformers_backend"
     except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
-        logger.info("qwen_asr.core.transformers_backend unavailable (%s); trying transformers fallback.", exc)
+        logger.warning("qwen_asr.core.transformers_backend unavailable (%s); trying transformers fallback.", exc)
 
     # Path 3: Lazy fallback compatible with transformers 4.57+ (no unconditional AutoModelForMultimodalLM)
     import transformers
@@ -206,9 +199,9 @@ def _load_qwen3_model_and_processor(base_model_id: str, dtype):
             try:
                 model = cls.from_pretrained(base_model_id, torch_dtype=dtype, trust_remote_code=True)
                 logger.info("Loaded Qwen3-ASR via transformers.%s", cls_name)
-                return model, processor
+                return model, processor, f"transformers.{cls_name}"
             except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
-                logger.debug("Could not load %s: %s", cls_name, exc)
+                logger.warning("Could not load %s: %s", cls_name, exc)
     raise RuntimeError(
         f"Could not load {base_model_id}. Install official package with: pip install qwen-asr"
     )
@@ -221,12 +214,14 @@ def _load_qwen3_eval_dataset(
     datasets_cfg: dict[str, Any] | None = None,
 ):
     """Load validation split, optionally mixing monolingual validation slices for joint eval_loss selection."""
+    strip_unk_labels = bool(data_cfg.get("strip_unk_labels", True))
     primary_eval = load_asr_split(
         dataset_name=data_cfg.get("eval_dataset", "ascend"),
         split=data_cfg.get("eval_split", "validation"),
         max_samples=32 if smoke_test else data_cfg.get("max_eval_samples"),
         seed=seed,
         datasets_cfg=datasets_cfg,
+        strip_unk_labels=strip_unk_labels,
     )
     replay_specs = data_cfg.get("eval_replay_sources") or []
     if not replay_specs:
@@ -242,8 +237,9 @@ def _load_qwen3_eval_dataset(
             split=spec.get("split", "validation"),
             max_samples=max_n,
             seed=seed,
-            optional=bool(spec.get("optional", True)),
+            optional=bool(spec.get("optional", False)),
             datasets_cfg=datasets_cfg,
+            strip_unk_labels=strip_unk_labels,
         )
         if ds is not None and len(ds) > 0:
             logger.info("Loaded eval replay source '%s': %d samples", spec["dataset"], len(ds))
@@ -258,6 +254,7 @@ def prepare_qwen3_manifests(
     datasets_cfg: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Export identical CS + replay datasets as JSONL manifests compatible with QwenLM/Qwen3-ASR."""
+    validate_train_config(cfg, "qwen3_asr")
     ds_cfg = datasets_cfg or resolve_datasets_config()
     data_cfg = cfg["data"]
     seed = int(cfg["training"].get("seed", 42))
@@ -295,9 +292,11 @@ def train_qwen3_asr_lora(
         train_m, _ = prepare_qwen3_manifests(cfg, smoke_test=smoke_test, datasets_cfg=datasets_cfg)
         return train_m
 
+    validate_train_config(cfg, "qwen3_asr")
+
     import torch
     from peft import LoraConfig, get_peft_model
-    from transformers import Trainer, TrainingArguments
+    from transformers import Trainer, TrainingArguments, set_seed
 
     ds_cfg = datasets_cfg or resolve_datasets_config()
     model_cfg = cfg["model"]
@@ -315,7 +314,7 @@ def train_qwen3_asr_lora(
     use_bf16 = bool(train_cfg.get("bf16", True)) and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-    model, processor = _load_qwen3_model_and_processor(base_model_id, dtype=dtype)
+    model, processor, model_loader = _load_qwen3_model_and_processor(base_model_id, dtype=dtype)
     if hasattr(processor, "tokenizer"):
         processor.tokenizer.padding_side = "right"
 
@@ -335,9 +334,7 @@ def train_qwen3_asr_lora(
     if hasattr(train_module, "config"):
         train_module.config.use_cache = False
 
-    # Fix RNG before LoRA weight initialization so paired single-variable ablations share identical init
-    from transformers import set_seed
-
+    # The Trainer seeds only when it is constructed, which is after the adapter weights are drawn.
     set_seed(seed)
 
     lora_config = LoraConfig(
@@ -368,6 +365,10 @@ def train_qwen3_asr_lora(
         smoke_test=smoke_test,
         datasets_cfg=ds_cfg,
     )
+    replay_names = [spec["dataset"] for spec in data_cfg.get("replay_sources") or []]
+    eval_replay_names = [spec["dataset"] for spec in data_cfg.get("eval_replay_sources") or []]
+    train_data = summarize_sources(train_ds, ds_cfg, replay_sources=replay_names)
+    eval_data = summarize_sources(eval_ds, ds_cfg, replay_sources=eval_replay_names)
 
     train_bs = int(train_cfg.get("per_device_train_batch_size", 4))
     eval_bs = int(train_cfg.get("per_device_eval_batch_size", 4))
@@ -435,19 +436,23 @@ def train_qwen3_asr_lora(
     if hasattr(processor, "save_pretrained"):
         processor.save_pretrained(adapter_dir)
 
-    meta = {
-        "experiment_name": cfg.get("experiment_name"),
-        "smoke_test": smoke_test,
-        "peft_target": peft_target_name,
-        "train_runtime_sec": round(train_result.metrics.get("train_runtime", 0.0), 2),
-        "train_loss": train_result.metrics.get("train_loss"),
-        "best_model_checkpoint": trainer.state.best_model_checkpoint,
-        "best_metric_eval_loss": trainer.state.best_metric,
-        "adapter_dir": str(adapter_dir),
-    }
-    (output_dir / "train_summary.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    write_train_summary(
+        output_dir,
+        cfg=cfg,
+        seed=seed,
+        smoke_test=smoke_test,
+        resume_from_checkpoint=resume_from_checkpoint,
+        train_data=train_data,
+        eval_data=eval_data,
+        state=trainer.state,
+        metrics=train_result.metrics,
+        details={
+            "peft_target": peft_target_name,
+            "model_loader": model_loader,
+            "best_model_checkpoint": trainer.state.best_model_checkpoint,
+            "best_metric_eval_loss": trainer.state.best_metric,
+            "adapter_dir": str(adapter_dir),
+        },
     )
     logger.info(
         "Saved Qwen3-ASR LoRA adapter (%s) to %s (best_eval_loss=%s, ckpt=%s)",

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import copy
+import gzip
+import importlib.util
 import json
 from pathlib import Path
 
 import pytest
+from fakes import FakeTable
 
 from polyglot_asr.cli import build_parser
 from polyglot_asr.data.loaders import (
@@ -14,9 +18,15 @@ from polyglot_asr.data.loaders import (
     _partition_single_split_indices,
 )
 from polyglot_asr.eval import runner
-from polyglot_asr.metrics.mer import compute_script_strata, tokenize_mixed
+from polyglot_asr.metrics.mer import (
+    compute_script_strata,
+    paired_bootstrap_from_counts,
+    tokenize_mixed,
+)
 from polyglot_asr.metrics.normalizer import TextNormalizer
 from polyglot_asr.train.qwen3_asr_lora import Qwen3ASRLoRACollator
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_explicit_text_column_missing_raises_without_silent_fallback():
@@ -266,43 +276,6 @@ def test_loaders_cross_seed_and_partial_split_never_leak_and_probe_error_fails_c
 
     from polyglot_asr.data import loaders
 
-    class FakeTable:
-        def __init__(self, rows: list[dict]):
-            self._rows = rows
-
-        @property
-        def column_names(self):
-            return list(self._rows[0].keys()) if self._rows else []
-
-        def __len__(self):
-            return len(self._rows)
-
-        def __getitem__(self, key):
-            return [r[key] for r in self._rows]
-
-        def select(self, idxs):
-            return FakeTable([self._rows[i] for i in idxs])
-
-        def shuffle(self, seed=42):
-            import random as _r
-
-            idxs = list(range(len(self._rows)))
-            _r.Random(seed).shuffle(idxs)
-            return self.select(idxs)
-
-        def remove_columns(self, cols):
-            drop = set(cols)
-            return FakeTable([{k: v for k, v in r.items() if k not in drop} for r in self._rows])
-
-        def rename_column(self, old, new):
-            return FakeTable([{(new if k == old else k): v for k, v in r.items()} for r in self._rows])
-
-        def add_column(self, name, vals):
-            return FakeTable([{**r, name: v} for r, v in zip(self._rows, vals)])
-
-        def cast_column(self, col, _feat):
-            return self
-
     full_rows = [
         {"audio": {"path": f"rec_{i:03d}.wav"}, "text": f"utt {i}", "duration": 2.0}
         for i in range(60)
@@ -444,112 +417,162 @@ def test_qwen3_target_routes_pure_english_ascend_and_metric_matched_bootstrap():
     assert res_wer.metric == "wer" and res_cer.metric == "cer"
     assert res_wer.mer_a != res_cer.mer_a
     assert res_wer.zero_crossing_draws == 0
-    assert res_wer.mc_upper95_p > 0.0
+    assert res_wer.p_value == pytest.approx(2 / 201)
 
 
-def test_public_audit_counts_and_results_md_tables_stay_in_sync():
-    import importlib.util
-
-    root = Path(__file__).resolve().parents[1]
-    script_path = root / "scripts" / "verify_archived_results.py"
-    spec = importlib.util.spec_from_file_location("verify_archived_results", script_path)
-    mod = importlib.util.module_from_spec(spec)
+@pytest.fixture(scope="module")
+def audit_script():
+    spec = importlib.util.spec_from_file_location("verify_archived_results", ROOT / "scripts/verify_archived_results.py")
+    module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    spec.loader.exec_module(mod)
-
-    audit_path = root / "docs" / "audit_summary.json"
-    counts_path = root / "docs" / "public_utterance_counts.json.gz"
-    results_md = (root / "docs" / "results.md").read_text(encoding="utf-8")
-
-    # 1) Offline public verification must pass cleanly without private outputs/
-    mod.verify_public_counts(audit_path, counts_path)
-
-    # 2) Auto-generated tables embedded in docs/results.md must match audit_summary.json byte-for-byte
-    start_marker = "<!-- AUTO-GENERATED-AUDIT-TABLES:START -->\n"
-    end_marker = "<!-- AUTO-GENERATED-AUDIT-TABLES:END -->"
-    assert start_marker in results_md and end_marker in results_md
-    embedded = results_md.split(start_marker, 1)[1].split(end_marker, 1)[0]
-    expected = mod.render_audit_markdown_tables(json.loads(audit_path.read_text(encoding="utf-8")))
-    assert embedded == expected
-
-    # 3) Strict alignment check must raise AuditFailureError on duration mismatch
-    bad_data = {
-        "m1": {s: [{"index": 0, "reference": "a", "hypothesis": "a", "duration": 1.0}] for s in mod.SUITES},
-        "m2": {s: [{"index": 0, "reference": "a", "hypothesis": "a", "duration": 2.0}] for s in mod.SUITES},
-    }
-    with pytest.raises(mod.AuditFailureError, match="duration mismatch"):
-        mod._validate_suite_alignment(bad_data, [("m1", "x"), ("m2", "y")])
+    spec.loader.exec_module(module)
+    return module
 
 
-def test_public_audit_rejects_tampered_metrics_metadata_and_swapped_recordings(tmp_path):
-    import gzip
-    import importlib.util
+@pytest.fixture(scope="module")
+def published():
+    audit = json.loads((ROOT / "docs/audit_summary.json").read_text(encoding="utf-8"))
+    with gzip.open(ROOT / "docs/public_utterance_counts.json.gz", "rt", encoding="utf-8") as handle:
+        return {"audit": audit, "counts": json.load(handle)}
 
-    from polyglot_asr.metrics.mer import paired_bootstrap_from_counts
 
-    root = Path(__file__).resolve().parents[1]
-    script_path = root / "scripts" / "verify_archived_results.py"
-    spec = importlib.util.spec_from_file_location("verify_archived_results", script_path)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(mod)
+def test_public_audit_recomputes_every_section_from_counts(audit_script, published):
+    checked = audit_script.verify_public_counts(
+        ROOT / "docs/audit_summary.json", ROOT / "docs/public_utterance_counts.json.gz"
+    )
+    expected = {*audit_script.METADATA_KEYS, *audit_script.AUDIT_SECTIONS} - {"alignment"}
+    assert set(checked) == expected
+    # B=5,000 comparisons: 12 ASCEND pairs x 8 scopes, and 8 pairs x 5 scopes in each FLEURS language.
+    audit = published["audit"]
+    assert sum(len(scopes) for scopes in audit["bootstrap_ascend"].values()) == 12 * 8
+    assert sum(len(scopes) for pairs in audit["bootstrap_fleurs"].values() for scopes in pairs.values()) == 3 * 8 * 5
 
-    orig_audit = json.loads((root / "docs" / "audit_summary.json").read_text(encoding="utf-8"))
-    with gzip.open(root / "docs" / "public_utterance_counts.json.gz", "rt", encoding="utf-8") as fh:
-        orig_pub = json.load(fh)
 
-    def _run_tampered(audit_obj, pub_obj):
-        a_path = tmp_path / "audit.json"
-        c_path = tmp_path / "counts.json.gz"
-        a_path.write_text(json.dumps(audit_obj), encoding="utf-8")
-        c_path.write_bytes(gzip.compress(json.dumps(pub_obj).encode("utf-8"), mtime=0))
-        mod.verify_public_counts(a_path, c_path)
+def test_results_md_tables_match_the_audit_file(audit_script, published, tmp_path):
+    results_md = tmp_path / "results.md"
+    text = (ROOT / "docs/results.md").read_text(encoding="utf-8")
+    results_md.write_text(text, encoding="utf-8")
+    audit_script.sync_results_tables(results_md, published["audit"], write=False)
 
-    # 1) Tampering exp5c FLEURS-ZH CER to 99.99% MUST fail
-    bad = json.loads(json.dumps(orig_audit))
-    bad["fleurs_cross_rescore"]["exp5c_raw"]["zh_cer_fixed_raw_pct"] = 99.99
-    with pytest.raises(mod.AuditFailureError, match="zh_cer_fixed_raw_pct"):
-        _run_tampered(bad, orig_pub)
+    results_md.write_text(text.replace("| exp5c | 6.28% / 6.40% |", "| exp5c | 5.28% / 6.40% |"), encoding="utf-8")
+    with pytest.raises(audit_script.AuditFailureError, match="generated tables differ"):
+        audit_script.sync_results_tables(results_md, published["audit"], write=False)
+    audit_script.sync_results_tables(results_md, published["audit"], write=True)
+    assert results_md.read_text(encoding="utf-8") == text
 
-    # 2) Tampering exp2 embedded EN WER to 99.99% MUST fail
-    bad = json.loads(json.dumps(orig_audit))
-    bad["ascend_strata"]["exp2_all"]["strata"]["code_switched"]["latin_wer_pct"] = 99.99
-    with pytest.raises(mod.AuditFailureError, match="Embedded EN WER"):
-        _run_tampered(bad, orig_pub)
+    results_md.write_text(text.replace(audit_script.TABLES_START, ""), encoding="utf-8")
+    with pytest.raises(audit_script.AuditFailureError, match="markers not found"):
+        audit_script.sync_results_tables(results_md, published["audit"], write=True)
 
-    # 3) Tampering metadata / input_sha256 MUST fail
-    bad = json.loads(json.dumps(orig_audit))
-    bad["input_sha256"]["exp0_whisper__ascend_test"] = "deadbeef00000000"
-    with pytest.raises(mod.AuditFailureError, match="input_sha256"):
-        _run_tampered(bad, orig_pub)
 
-    # 4) Tampering a single FLEURS-ZH old-ref error count on exp3 MUST fail
-    bad_pub = json.loads(json.dumps(orig_pub))
-    bad_pub["suites"]["fleurs_zh_test"]["models"]["exp3_dora"]["fixed_old"][0][0] += 50
-    with pytest.raises(mod.AuditFailureError, match="exp3_dora"):
-        _run_tampered(orig_audit, bad_pub)
+DELETE = object()
+ZH_SCORES = ("fleurs_cross_rescore", "exp5c_raw")
+EXP2_STRATA = ("ascend_strata", "exp2_all")
+ZH_PAIRS = ("bootstrap_fleurs", "fleurs_zh_test")
+ZH_COUNTS = ("suites", "fleurs_zh_test")
 
-    # 5) Swapping recording sample_id on FLEURS MUST fail alignment
-    swapped_fleurs = {
-        "m1": {
-            s: [
-                {"index": 0, "sample_id": "rec_a", "reference": "a", "hypothesis": "a", "duration": 1.0},
-                {"index": 1, "sample_id": "rec_b", "reference": "b", "hypothesis": "b", "duration": 1.0},
-            ]
-            for s in mod.SUITES
-        },
-        "m2": {
-            s: [
-                {"index": 0, "sample_id": "rec_b" if s == "fleurs_zh_test" else "rec_a", "reference": "a", "hypothesis": "a", "duration": 1.0},
-                {"index": 1, "sample_id": "rec_a" if s == "fleurs_zh_test" else "rec_b", "reference": "b", "hypothesis": "b", "duration": 1.0},
-            ]
-            for s in mod.SUITES
-        },
-    }
-    with pytest.raises(mod.AuditFailureError, match="sample_id mismatch"):
-        mod._validate_suite_alignment(swapped_fleurs, [("m1", "x"), ("m2", "y")])
 
-    # 6) Paired bootstrap from counts must reject different per-utterance ref lengths with same sum
+@pytest.mark.parametrize(
+    ("target", "path", "value", "message"),
+    [
+        # Changed values
+        ("audit", (*ZH_SCORES, "zh_cer_fixed_raw_pct"), 99.99, "zh_cer_fixed_raw_pct"),
+        ("audit", (*ZH_SCORES, "zh_cer_format_neutral_pct"), 1.92, "zh_cer_format_neutral_pct"),
+        ("audit", (*EXP2_STRATA, "strata", "code_switched", "latin_wer_pct"), 99.99, "latin_wer_pct"),
+        ("audit", (*EXP2_STRATA, "strata", "code_switched", "latin_ref_tokens"), 944, "latin_ref_tokens"),
+        ("audit", (*EXP2_STRATA, "num_samples"), 1196, "num_samples"),
+        ("audit", ("alignment", "fleurs_ja_test", "num_samples"), 349, "num_samples"),
+        ("audit", ("fleurs_references", "fleurs_zh_test", "unique_texts"), 350, "unique_texts"),
+        ("audit", ("bootstrap_ascend", "exp0_qwen__vs__exp5c_raw", "all", "p_value"), 0.5, "p_value"),
+        ("audit", (*ZH_PAIRS, "exp0_whisper__vs__exp2_all", "format_neutral", "ci95_diff_pct"), [-1.0, 0.5], "ci95"),
+        ("audit", ("input_sha256", "exp0_whisper__ascend_test"), "deadbeef00000000", "input_sha256"),
+        ("audit", ("num_bootstrap",), 1000, "num_bootstrap"),
+        ("audit", ("opencc_active",), False, "opencc_active"),
+        ("audit", ("format_neutral_spec_version",), 0, "format_neutral_spec_version"),
+        # Missing values, models, comparisons, and sections
+        ("audit", (*ZH_SCORES, "zh_cer_fixed_raw_pct"), DELETE, "missing keys"),
+        ("audit", EXP2_STRATA, DELETE, "missing keys"),
+        ("audit", ("bootstrap_ascend", "exp0_whisper__vs__exp2_all"), DELETE, "missing keys"),
+        ("audit", (*ZH_PAIRS, "exp0_whisper__vs__exp2_all"), DELETE, "missing keys"),
+        ("audit", (*ZH_PAIRS, "exp0_whisper__vs__exp2_all", "format_neutral"), DELETE, "missing keys"),
+        ("audit", ("bootstrap_fleurs", "fleurs_en_test"), DELETE, "expected an object"),
+        ("audit", ("whole_utterance_sensitivity",), DELETE, "missing keys"),
+        # Values that the counts cannot support
+        ("audit", ("bootstrap_ascend", "exp5c_raw__vs__exp9_fake"), {"all": {"p_value": 0.0004}}, "unexpected keys"),
+        ("audit", (*ZH_PAIRS, "exp0_qwen__vs__exp9_fake"), {}, "unexpected keys"),
+        ("audit", (*ZH_SCORES, "zh_cer_best_pct"), 1.0, "unexpected keys"),
+        ("audit", ("fleurs_cross_rescore", "exp9_fake"), {}, "unexpected keys"),
+        ("audit", ("verified_by",), "nobody", "unexpected keys"),
+        # Changed counts
+        ("counts", (*ZH_COUNTS, "tables", "fixed_old", "edits", "exp3_dora", 0, 0), 5000, "exp3_dora"),
+        ("counts", (*ZH_COUNTS, "tables", "fixed_old", "edits", "exp3_dora", 0, 2), 50, "exp3_dora"),
+        ("counts", (*ZH_COUNTS, "tables", "format_neutral", "edits", "exp5c_raw", 0, 2), 50, "zh_cer_format_neutral"),
+        ("counts", (*ZH_COUNTS, "tables", "format_neutral"), DELETE, "missing keys"),
+        ("counts", (*ZH_COUNTS, "tables", "fixed_raw", "ref_units"), [1], "expected 350 entries"),
+        ("counts", ("suites", "ascend_test", "num_samples"), 1196, "num_samples"),
+        ("counts", ("suites", "ascend_test", "reference", "script", 0), "latin_only", "ascend_strata"),
+        ("counts", ("schema_version",), 2, "schema_version"),
+    ],
+)
+def test_public_audit_rejects_changed_missing_and_injected_values(
+    audit_script, published, target, path, value, message
+):
+    tampered = {**published, target: copy.deepcopy(published[target])}
+    node = tampered[target]
+    for key in path[:-1]:
+        node = node[key]
+    if value is DELETE:
+        del node[path[-1]]
+    else:
+        assert path[-1] not in node if message == "unexpected keys" else node[path[-1]] != value
+        node[path[-1]] = value
+    with pytest.raises(audit_script.AuditFailureError, match=message):
+        audit_script.verify_audit(tampered["audit"], tampered["counts"])
+
+
+def test_audit_command_fails_on_a_tampered_file_and_protects_published_output(
+    audit_script, published, tmp_path, monkeypatch, capsys
+):
+    (tmp_path / "docs").mkdir()
+    for name in ("results.md", "public_utterance_counts.json.gz"):
+        (tmp_path / "docs" / name).write_bytes((ROOT / "docs" / name).read_bytes())
+    audit = copy.deepcopy(published["audit"])
+    audit["ascend_strata"]["exp5c_raw"]["all_mer_pct"] = 1.0
+    (tmp_path / "docs/audit_summary.json").write_text(json.dumps(audit), encoding="utf-8")
+
+    def run(*argv: str) -> str:
+        monkeypatch.setattr("sys.argv", ["verify_archived_results.py", "--root", str(tmp_path), *argv])
+        with pytest.raises(SystemExit) as exit_info:
+            audit_script.main()
+        assert exit_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "[VERIFIED]" not in captured.out
+        return captured.err
+
+    assert "all_mer_pct" in run("--verify-public")
+    assert "non-default B or seed" in run("--bootstrap", "100")
+    assert "together" in run("-o", "elsewhere.json")
+
+
+def test_alignment_rejects_different_durations_and_swapped_recordings(audit_script):
+    def rows(ids: tuple[str, str], duration: float = 1.0) -> list[dict[str, object]]:
+        return [
+            {"index": i, "sample_id": ids[i], "reference": text, "hypothesis": text, "duration": duration}
+            for i, text in enumerate("ab")
+        ]
+
+    models = [("m1", "x"), ("m2", "y")]
+    base = {suite: rows(("rec_a", "rec_b")) for suite in audit_script.SUITES}
+    assert set(audit_script._validate_suite_alignment({"m1": base, "m2": base}, models)) == set(audit_script.SUITES)
+
+    longer = {**base, "ascend_test": rows(("rec_a", "rec_b"), duration=2.0)}
+    with pytest.raises(audit_script.AuditFailureError, match="duration mismatch"):
+        audit_script._validate_suite_alignment({"m1": base, "m2": longer}, models)
+    swapped = {**base, "fleurs_zh_test": rows(("rec_b", "rec_a"))}
+    with pytest.raises(audit_script.AuditFailureError, match="sample_id mismatch"):
+        audit_script._validate_suite_alignment({"m1": base, "m2": swapped}, models)
+
+
+def test_bootstrap_from_counts_rejects_different_reference_lengths():
     with pytest.raises(ValueError, match="per-utterance reference units"):
         paired_bootstrap_from_counts([(1, 2), (0, 4)], [(1, 4), (0, 2)], num_bootstrap=50, seed=42)
-

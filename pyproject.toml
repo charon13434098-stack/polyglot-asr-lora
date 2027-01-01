@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "polyglot-asr-lora"
 version = "0.1.0"
-description = "Code-switching multilingual ASR (ZH/JP/EN) optimization with LoRA/DoRA/PiSSA, anti-forgetting replay, and edge deployment (faster-whisper & MLX)."
+description = "Mandarin-English code-switching ASR: LoRA and DoRA fine-tuning of Whisper and Qwen3-ASR, single-language regression checks, paired statistics, and local inference with faster-whisper and MLX."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -40,9 +40,14 @@ mlx = [
 qwen = [
     "qwen-asr>=0.0.1",
 ]
+figures = [
+    "matplotlib>=3.9",
+]
+# Ruff changes its default rules between minor versions, so the version range is narrow.
 dev = [
     "pytest>=8.0",
-    "ruff>=0.8.0",
+    "ruff>=0.17,<0.18",
+    "soundfile>=0.12.1",
 ]
 
 [project.scripts]

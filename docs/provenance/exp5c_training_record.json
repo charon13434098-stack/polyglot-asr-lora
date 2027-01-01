@@ -1,0 +1,262 @@
+{
+  "experiment": "exp5c_qwen3_asr_lora_raw",
+  "config": "configs/exp5c_qwen3_asr_lora_raw.yaml",
+  "about": "Values read from the run's own files, which are identified below by SHA-256. The files and the adapter weights are on the author's private Google Drive. The weights were not available for hashing.",
+  "source_files": {
+    "exp5c_train.log": {
+      "bytes": 158748,
+      "sha256": "09e1374f93d77905b2b2405322a1d06ac0887a122d7dd81622fe0b3256fd2da8"
+    },
+    "train_summary.json": {
+      "bytes": 442,
+      "sha256": "ab02baf98bd310b40d0843bc61b99ce6f23435a2dadb4448327150ac8c916250"
+    },
+    "best_adapter/adapter_config.json": {
+      "bytes": 1321,
+      "sha256": "f37c4a8d491de9f9ca7d8a3c5c7755c4a049eb3cddb978378048aec86efb43b1"
+    },
+    "checkpoint-600/trainer_state.json": {
+      "bytes": 6517,
+      "sha256": "19e06924694f9ea152c7e9bc025c344a3b85822422cc8e3c5bb8e5a6b94ce0eb"
+    },
+    "checkpoint-796/trainer_state.json": {
+      "bytes": 7922,
+      "sha256": "b8a408c09c8e1380232e18e5bd333cf2654209ec7890da974fb1655faec5ad6f"
+    },
+    "eval/eval_summary.json": {
+      "bytes": 18991,
+      "sha256": "48c25ef99a7033016435261f8e4c5f672ad16b7bcc56847d36c5a5417ba9672b"
+    },
+    "eval/eval_summary.md": {
+      "bytes": 389,
+      "sha256": "0d861cbeb03512f0e689df623b1a97dae96b2e84f591b3f1bbb35bbe637e6285"
+    }
+  },
+  "recorded": {
+    "experiment_name": "exp5b_qwen3_asr_lora_reg",
+    "output_dir": "outputs/exp5c_qwen3_asr_lora_raw",
+    "smoke_test": false,
+    "software": {
+      "python": "3.13",
+      "torch": "2.14.1+cu130",
+      "transformers": "4.57.6",
+      "peft": "0.22.0"
+    },
+    "model_loader": "qwen_asr.Qwen3ASRModel",
+    "peft_target": "thinker",
+    "base_model_class": "Qwen3ASRThinkerForConditionalGeneration",
+    "adapter": {
+      "r": 16,
+      "lora_alpha": 32,
+      "lora_dropout": 0.05,
+      "bias": "none",
+      "use_dora": false,
+      "init_lora_weights": true,
+      "target_modules": [
+        "down_proj",
+        "gate_proj",
+        "k_proj",
+        "o_proj",
+        "q_proj",
+        "up_proj",
+        "v_proj"
+      ],
+      "trainable_params": 11640832,
+      "all_params": 794066944,
+      "trainable_pct": 1.466
+    },
+    "train_samples": {
+      "ascend": 9538,
+      "fleurs_zh": 1058,
+      "fleurs_ja": 1060,
+      "fleurs_en": 1057,
+      "total": 12713
+    },
+    "replay_targets": {
+      "fleurs_zh": 1060,
+      "fleurs_ja": 1060,
+      "fleurs_en": 1059
+    },
+    "validation_samples": {
+      "ascend": 385,
+      "fleurs_zh": 100,
+      "fleurs_ja": 100,
+      "fleurs_en": 100,
+      "total": 685
+    },
+    "skipped_datasets": {
+      "switchlingua_jpn": "gated on the Hub"
+    },
+    "trainer": {
+      "per_device_train_batch_size": 4,
+      "num_train_epochs": 2,
+      "max_steps": 796,
+      "eval_steps": 100,
+      "save_steps": 100,
+      "logging_steps": 25,
+      "early_stopping_patience": 3
+    },
+    "eval_loss_by_step": {
+      "100": 0.373967,
+      "200": 0.352018,
+      "300": 0.340683,
+      "400": 0.332855,
+      "500": 0.33085,
+      "600": 0.327902,
+      "700": 0.328592
+    },
+    "logged_train_loss_by_step": {
+      "25": 10.1351,
+      "50": 4.9451,
+      "75": 2.9651,
+      "100": 2.4885,
+      "125": 2.2896,
+      "150": 2.3912,
+      "175": 2.3805,
+      "200": 2.2141,
+      "225": 2.2799,
+      "250": 2.3378,
+      "275": 2.0601,
+      "300": 2.2008,
+      "325": 2.1606,
+      "350": 2.1173,
+      "375": 2.1713,
+      "400": 2.1111,
+      "425": 1.8408,
+      "450": 2.0689,
+      "475": 2.0519,
+      "500": 1.8826,
+      "525": 1.9693,
+      "550": 1.8959,
+      "575": 1.9355,
+      "600": 1.9715,
+      "625": 1.9618,
+      "650": 1.9969,
+      "675": 1.7283,
+      "700": 1.9994,
+      "725": 1.8723,
+      "750": 1.8499,
+      "775": 1.978
+    },
+    "best_checkpoint": {
+      "step": 600,
+      "eval_loss": 0.327902
+    },
+    "train_runtime_sec": 2472.1,
+    "train_loss": 0.469623,
+    "evaluation": {
+      "config_description": "Zero-shot baseline evaluation for Whisper-large-v3-turbo and Qwen3-ASR-0.6B",
+      "opencc_active": true,
+      "normalizer": {
+        "convert_t2s": true,
+        "lowercase": true,
+        "strip_punctuation": true
+      },
+      "suites": {
+        "ascend_test": {
+          "num_samples": 1197,
+          "ref_tokens": 11395,
+          "substitutions": 653,
+          "deletions": 207,
+          "insertions": 251,
+          "mer_pct": 9.75,
+          "cer_pct": 9.83,
+          "wer_pct": 31.14,
+          "cjk_cer_pct": 7.71,
+          "latin_wer_pct": 23.24,
+          "hallucination_pct": 0.0,
+          "rtf": 0.0493
+        },
+        "fleurs_zh_test": {
+          "num_samples": 350,
+          "ref_tokens": 12709,
+          "substitutions": 204,
+          "deletions": 130,
+          "insertions": 108,
+          "mer_pct": 3.48,
+          "cer_pct": 6.28,
+          "wer_pct": 41.36,
+          "cjk_cer_pct": 2.7,
+          "latin_wer_pct": 51.61,
+          "hallucination_pct": 0.0,
+          "rtf": 0.0292
+        },
+        "fleurs_ja_test": {
+          "num_samples": 350,
+          "ref_tokens": 17491,
+          "substitutions": 954,
+          "deletions": 236,
+          "insertions": 223,
+          "mer_pct": 8.08,
+          "cer_pct": 8.05,
+          "wer_pct": 64.44,
+          "cjk_cer_pct": 7.97,
+          "latin_wer_pct": 33.47,
+          "hallucination_pct": 0.0,
+          "rtf": 0.0321
+        },
+        "fleurs_en_test": {
+          "num_samples": 350,
+          "ref_tokens": 7748,
+          "substitutions": 227,
+          "deletions": 55,
+          "insertions": 69,
+          "mer_pct": 4.53,
+          "cer_pct": 2.25,
+          "wer_pct": 4.47,
+          "cjk_cer_pct": null,
+          "latin_wer_pct": 4.53,
+          "hallucination_pct": 0.0,
+          "rtf": 0.0325
+        }
+      }
+    }
+  },
+  "derived": {
+    "replay_samples_share_pct": 24.97,
+    "gradient_accumulation_steps": {
+      "value": 8,
+      "from": "398 optimizer steps per epoch over 12,713 samples at batch size 4"
+    },
+    "learning_rate": {
+      "peak": 2e-05,
+      "warmup_steps": 80,
+      "schedule": "cosine",
+      "from": "reproduces all 31 logged learning rates"
+    },
+    "mean_logged_train_loss": 2.4597
+  },
+  "inferred": {
+    "code_commit": {
+      "value": "5403d14",
+      "from": "latest commit on main while the run was active; the next one, b131eef, came after the adapter was saved"
+    },
+    "fleurs_text_column": {
+      "value": "raw_transcription",
+      "from": "configs/datasets.yaml at 5403d14, and the FLEURS references in this run's archived predictions"
+    },
+    "settings_no_file_repeats": {
+      "value": {
+        "seed": 42,
+        "weight_decay": 0.02,
+        "strip_unk_labels": false
+      },
+      "from": "exp5b_qwen3_asr_lora_reg.yaml and the code at that commit"
+    }
+  },
+  "not_recorded": [
+    "GPU model",
+    "code commit",
+    "seed",
+    "weight decay",
+    "FLEURS text column",
+    "Hub dataset revisions"
+  ],
+  "notes": [
+    "The run was interrupted and resumed. The first process started at 2026-12-29 02:14:13 on the log's own clock and last reported step 661 of 796. A second process started at 04:55:43, continued from checkpoint-600, and saved the adapter at 05:37:39.",
+    "train_runtime_sec and train_loss cover only the resumed part (steps 601-796). The Trainer restarts its clock and loss sum on resume but divides the sum by all 796 steps, so train_loss is not the mean loss of the run. Use logged_train_loss_by_step instead.",
+    "The initial adapter weights are not reproducible: at commit 5403d14 the adapter was created before any random seed was set.",
+    "experiment_name is exp5b's because the run started from exp5b_qwen3_asr_lora_reg.yaml with training.output_dir overridden. The evaluation summary repeats exp0_baseline.yaml's description for the same reason.",
+    "FLEURS-JA CER is 8.05 here and 8.04 when docs/audit_summary.json rescores the archived predictions. The cause of the 0.01 pp difference was not isolated."
+  ]
+}

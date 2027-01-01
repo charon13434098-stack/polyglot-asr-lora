@@ -9,8 +9,12 @@ import sys
 from pathlib import Path
 
 from polyglot_asr.eval.report import merge_eval_summaries
-from polyglot_asr.metrics.mer import evaluate_predictions, paired_bootstrap_mer_test
-from polyglot_asr.metrics.normalizer import TextNormalizer
+from polyglot_asr.metrics.mer import (
+    DEFAULT_NUM_BOOTSTRAP,
+    evaluate_predictions,
+    paired_bootstrap_metric_test,
+)
+from polyglot_asr.metrics.normalizer import FormatNeutralNormalizer, TextNormalizer
 
 
 def _default_backend() -> str:
@@ -74,7 +78,8 @@ def _cmd_transcribe(args: argparse.Namespace) -> None:
 
 
 def _normalizer(args: argparse.Namespace) -> TextNormalizer:
-    return TextNormalizer(
+    view = FormatNeutralNormalizer if args.format_neutral else TextNormalizer
+    return view(
         convert_t2s=not args.no_t2s,
         lowercase=not args.keep_case,
         strip_punctuation=not args.keep_punct,
@@ -106,10 +111,11 @@ def _cmd_compare(args: argparse.Namespace) -> None:
         raise ValueError("Provide either (--pred-a and --pred-b) JSONL files or (--ref, --hyp-a, --hyp-b) text files.")
 
     norm = _normalizer(args)
-    res = paired_bootstrap_mer_test(
+    res = paired_bootstrap_metric_test(
         references=refs,
         hypotheses_a=hyps_a,
         hypotheses_b=hyps_b,
+        metric=args.metric,
         num_bootstrap=args.bootstrap,
         seed=args.seed,
         normalizer=norm,
@@ -189,7 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--ref", default=None, help="Reference text file (if not using JSONL).")
     p_cmp.add_argument("--hyp-a", default=None, help="Baseline hypothesis text file.")
     p_cmp.add_argument("--hyp-b", default=None, help="Candidate hypothesis text file.")
-    p_cmp.add_argument("--bootstrap", type=int, default=1000, help="Number of bootstrap resamples.")
+    p_cmp.add_argument("--metric", choices=["mer", "cer", "wer"], default="mer",
+                       help="MER for code-switched speech, CER for Chinese or Japanese, WER for English.")
+    p_cmp.add_argument("--bootstrap", type=int, default=DEFAULT_NUM_BOOTSTRAP, help="Number of bootstrap resamples.")
     p_cmp.add_argument("--seed", type=int, default=42)
     p_cmp.set_defaults(func=_cmd_compare)
 
@@ -207,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
         diag.add_argument("--pred-a", "--predictions", required=True, help="Predictions JSONL.")
         diag.add_argument("--pred-b", help="Optional paired candidate JSONL.")
         diag.add_argument("--top-k", type=int, default=10)
-        diag.add_argument("--bootstrap", type=int, default=1000)
+        diag.add_argument("--bootstrap", type=int, default=DEFAULT_NUM_BOOTSTRAP)
         diag.add_argument("--seed", type=int, default=42)
         scoring_commands.append(diag)
         diag.add_argument("-o", "--output", "--output-dir", default="outputs/analysis")
@@ -217,6 +225,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--no-t2s", action="store_true", help="Disable Traditional-to-Simplified normalization.")
         command.add_argument("--keep-case", action="store_true", help="Preserve letter case.")
         command.add_argument("--keep-punct", action="store_true", help="Preserve punctuation during normalization.")
+        command.add_argument("--format-neutral", action="store_true",
+                             help="Also unify written numbers, dates, percentages, and abbreviations.")
 
     edge = sub.add_parser("benchmark-edge", help="Benchmark local exported Whisper models.")
     edge.add_argument("--config", action="append", default=[], metavar="BACKEND:PRECISION:PATH",

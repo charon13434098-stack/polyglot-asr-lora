@@ -3,7 +3,7 @@ description: "Whisper-large-v3-turbo standard LoRA (attention q_proj/v_proj only
 
 model:
   base_model_id: "openai/whisper-large-v3-turbo"
-  dtype: "bfloat16"
+  decoder_prefix: "sot_notimestamps"  # As trained: labels had no language or task token
   freeze_feature_encoder: true
   apply_spec_augment: true
   mask_time_prob: 0.05
@@ -22,11 +22,10 @@ data:
   train_sources:
     - dataset: "ascend"
       split: "train"
-      weight: 1.0
     - dataset: "switchlingua_jpn"
       split: "train"
-      weight: 1.0
-      optional: true
+      optional: true  # Gated and skipped: no Japanese-English recordings were used
+  strip_unk_labels: false  # As trained: labels kept ASCEND's literal [UNK] markers
   eval_dataset: "ascend"
   eval_split: "validation"
   replay_ratio: 0.0

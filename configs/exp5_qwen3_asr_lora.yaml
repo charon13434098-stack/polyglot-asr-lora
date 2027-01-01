@@ -1,9 +1,8 @@
 experiment_name: "exp5_qwen3_asr_lora"
-description: "Cross-architecture comparison: Qwen3-ASR-0.6B LoRA fine-tuning on identical CS + replay mix"
+description: "Cross-architecture recipe: Qwen3-ASR-0.6B LoRA on ASCEND + 20% monolingual replay"
 
 model:
   base_model_id: "Qwen/Qwen3-ASR-0.6B"
-  dtype: "bfloat16"
 
 peft:
   method: "lora"
@@ -12,27 +11,26 @@ peft:
   lora_dropout: 0.05
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
   use_dora: false
-  init_lora_weights: true
 
 data:
   train_sources:
     - dataset: "ascend"
       split: "train"
-      weight: 1.0
     - dataset: "switchlingua_jpn"
       split: "train"
-      weight: 1.0
-      optional: true
+      optional: true  # Gated and skipped: no Japanese-English recordings were used
+  strip_unk_labels: false  # As trained: labels kept ASCEND's literal [UNK] markers
   eval_dataset: "ascend"
   eval_split: "validation"
-  # 20% monolingual replay (weighted toward JA/ZH/EN) to close Qwen3-ASR's 9.0% JA gap while pushing ASCEND < 10%
+  # 20% of utterances, roughly 52% of audio time. The ratio was raised from 15% after seeing the
+  # zero-shot FLEURS-JA test CER (9.0%), so FLEURS test influenced this recipe.
   replay_ratio: 0.20
   replay_sources:
-    - dataset: "fleurs_zh"
+    - dataset: "fleurs_zh_spaced"
       split: "train"
-    - dataset: "fleurs_ja"
+    - dataset: "fleurs_ja_spaced"
       split: "train"
-    - dataset: "fleurs_en"
+    - dataset: "fleurs_en_spaced"
       split: "train"
   manifest_dir: "data/qwen3_manifests"
 
@@ -52,4 +50,5 @@ training:
   save_steps: 200
   logging_steps: 25
   save_total_limit: 2
+  load_best_model_at_end: false  # As trained: the last adapter was kept, not the one with the best validation loss
   seed: 42

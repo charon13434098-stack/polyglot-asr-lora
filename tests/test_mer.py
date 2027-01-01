@@ -1,11 +1,15 @@
+import random
+
 import pytest
 
 from polyglot_asr.metrics.mer import (
+    DEFAULT_NUM_BOOTSTRAP,
     compute_cer,
     compute_mer,
     compute_script_breakdown,
     compute_wer,
     evaluate_predictions,
+    paired_bootstrap_from_counts,
     paired_bootstrap_mer_test,
     tokenize_mixed,
 )
@@ -112,3 +116,50 @@ def test_paired_bootstrap_detects_significant_improvement_and_null_case():
     same = paired_bootstrap_mer_test(refs, hyps_good, hyps_good, num_bootstrap=200, seed=42, normalizer=norm)
     assert same.diff_b_minus_a == 0.0
     assert same.significant is False
+    assert same.p_value == 1.0
+
+
+def test_bootstrap_p_value_uses_plus_one_correction():
+    """p = min(1, 2 * (k + 1) / (B + 1)), so a finite simulation never reports zero."""
+    worse = [(3, 10)] * 40
+    better = [(1, 10)] * 40
+    for draws in (99, 5000):
+        res = paired_bootstrap_from_counts(worse, better, num_bootstrap=draws)
+        assert res.zero_crossing_draws == 0
+        assert res.p_value == pytest.approx(2 / (draws + 1))
+    assert res.to_dict()["p_value"] == 0.0004
+    assert "mc_upper95_p" not in res.to_dict()
+
+    mixed_a = [(i % 4, 10) for i in range(60)]
+    mixed_b = [((i * 7) % 5, 10) for i in range(60)]
+    res = paired_bootstrap_from_counts(mixed_a, mixed_b, num_bootstrap=400)
+    k, valid = res.zero_crossing_draws, res.valid_bootstrap_draws
+    assert k > 0
+    assert res.p_value == pytest.approx(min(1.0, 2 * (k + 1) / (valid + 1)))
+
+
+@pytest.mark.parametrize(("n_utt", "draws"), [(1, 7), (2, 40), (33, 120), (350, 60)])
+def test_vectorised_bootstrap_matches_sequential_resampling(n_utt, draws):
+    """The vectorised sampler must reproduce random.Random(seed).randrange draw for draw."""
+    source = random.Random(n_utt)
+    counts_a = [(source.randint(0, 9), source.randint(1, 12)) for _ in range(n_utt)]
+    counts_b = [(source.randint(0, 9), units) for _, units in counts_a]
+
+    rng = random.Random(42)
+    diffs = []
+    for _ in range(draws):
+        picks = [rng.randrange(n_utt) for _ in range(n_utt)]
+        delta = sum(counts_b[i][0] - counts_a[i][0] for i in picks)
+        diffs.append(delta / sum(counts_a[i][1] for i in picks))
+    diffs.sort()
+
+    res = paired_bootstrap_from_counts(counts_a, counts_b, num_bootstrap=draws, seed=42)
+    assert res.ci95_low == diffs[int(0.025 * draws)]
+    assert res.ci95_high == diffs[min(int(0.975 * draws), draws - 1)]
+    assert res.zero_crossing_draws == min(sum(d >= 0 for d in diffs), sum(d <= 0 for d in diffs))
+
+
+def test_default_number_of_resamples_matches_published_audit():
+    assert DEFAULT_NUM_BOOTSTRAP == 5000
+    res = paired_bootstrap_from_counts([(1, 4), (2, 5)], [(1, 4), (1, 5)])
+    assert res.num_bootstrap == 5000

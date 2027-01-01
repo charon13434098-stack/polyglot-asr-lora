@@ -1,9 +1,10 @@
+# Planned only: no run of this config is archived.
 experiment_name: "exp4_whisper_pissa_replay"
 description: "Whisper-large-v3-turbo PiSSA (Principal Singular Values Adaptation) all-linear + 15% monolingual replay"
 
 model:
   base_model_id: "openai/whisper-large-v3-turbo"
-  dtype: "bfloat16"
+  decoder_prefix: "sot_notimestamps"  # Same as exp1-exp3, for comparability
   freeze_feature_encoder: true
   apply_spec_augment: true
   mask_time_prob: 0.05
@@ -22,20 +23,19 @@ data:
   train_sources:
     - dataset: "ascend"
       split: "train"
-      weight: 1.0
     - dataset: "switchlingua_jpn"
       split: "train"
-      weight: 1.0
-      optional: true
+      optional: true  # Gated
+  strip_unk_labels: false  # Same as exp1-exp3, for comparability
   eval_dataset: "ascend"
   eval_split: "validation"
   replay_ratio: 0.15
   replay_sources:
-    - dataset: "fleurs_zh"
+    - dataset: "fleurs_zh_spaced"
       split: "train"
-    - dataset: "fleurs_ja"
+    - dataset: "fleurs_ja_spaced"
       split: "train"
-    - dataset: "fleurs_en"
+    - dataset: "fleurs_en_spaced"
       split: "train"
   max_label_length: 256
 

@@ -7,18 +7,41 @@ import hashlib
 import json
 import logging
 import time
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
 
-from polyglot_asr.config import resolve_datasets_config
+from polyglot_asr.config import resolve_datasets_config, validate_eval_config
 from polyglot_asr.data.loaders import load_asr_split
 from polyglot_asr.eval.report import save_eval_summary
 from polyglot_asr.metrics.mer import evaluate_predictions
-from polyglot_asr.metrics.normalizer import TextNormalizer
+from polyglot_asr.metrics.normalizer import (
+    FORMAT_NEUTRAL_SPEC_VERSION,
+    FormatNeutralNormalizer,
+    TextNormalizer,
+)
+from polyglot_asr.provenance import environment_record, library_versions
 
 logger = logging.getLogger(__name__)
+
+# Packages whose version can change a backend's output
+_BACKEND_PACKAGES = {
+    "whisper_hf": ("torch", "transformers", "tokenizers", "peft"),
+    "faster_whisper": ("faster-whisper", "ctranslate2"),
+    "mlx_whisper": ("mlx-whisper", "mlx"),
+    "qwen3_asr": ("qwen-asr", "torch", "transformers", "tokenizers", "peft"),
+}
+# Source files that decide which audio is decoded, how, and how it is scored
+_EVALUATION_SOURCES = (
+    "eval/runner.py",
+    "data/loaders.py",
+    "metrics/hallucination.py",
+    "metrics/mer.py",
+    "metrics/normalizer.py",
+    "metrics/numerals.py",
+)
 
 
 def _resolve_torch_dtype(name: str):
@@ -113,6 +136,8 @@ class _FasterWhisperBackend:
         self.beam_size = int(model_cfg.get("beam_size", 5))
         self.language = model_cfg.get("language")
         self.vad_filter = bool(model_cfg.get("vad_filter", False))
+        # When unset, the library re-decodes poor segments at rising sampling temperatures.
+        self.options = {"temperature": model_cfg["temperature"]} if "temperature" in model_cfg else {}
         self.model = WhisperModel(
             model_cfg["model_id"],
             device=model_cfg.get("device", "auto"),
@@ -128,6 +153,7 @@ class _FasterWhisperBackend:
                 beam_size=self.beam_size,
                 language=self.language,
                 vad_filter=self.vad_filter,
+                **self.options,
             )
             preds.append(" ".join(seg.text.strip() for seg in segments).strip())
         return preds, time.perf_counter() - t0
@@ -142,6 +168,8 @@ class _MLXWhisperBackend:
         self.name = model_cfg["name"]
         self.repo = model_cfg["model_id"]
         self.language = model_cfg.get("language")
+        # When unset, the library re-decodes poor segments at rising sampling temperatures.
+        self.options = {"temperature": model_cfg["temperature"]} if "temperature" in model_cfg else {}
 
     def transcribe(self, dataset, suite_name: str) -> tuple[list[str], float]:
         import mlx_whisper
@@ -153,6 +181,7 @@ class _MLXWhisperBackend:
                 ex["audio"]["array"],
                 path_or_hf_repo=self.repo,
                 language=self.language,
+                **self.options,
             )
             preds.append(str(res.get("text", "")).strip())
         return preds, time.perf_counter() - t0
@@ -163,101 +192,51 @@ class _MLXWhisperBackend:
 
 class _Qwen3ASRBackend:
     def __init__(self, model_cfg: dict[str, Any]) -> None:
+        try:
+            from qwen_asr import Qwen3ASRModel
+        except ImportError as exc:
+            raise ImportError(
+                "The qwen3_asr backend needs the qwen-asr package: pip install qwen-asr. There is no "
+                "fallback, because a generic transformers loader would prompt and decode differently."
+            ) from exc
         import torch
 
         self.name = model_cfg["name"]
-        model_id = model_cfg["model_id"]
-        adapter_path = model_cfg.get("adapter_path")
-        dtype = _resolve_torch_dtype(model_cfg.get("dtype", "bfloat16"))
         self.batch_size = int(model_cfg.get("batch_size", 8))
-        self._mode = "qwen_asr"
-        self.asr = None
-        self.model = None
-        self.processor = None
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-
-        try:
-            from qwen_asr import Qwen3ASRModel
-
-            logger.info("Loading Qwen3-ASR once via qwen_asr: %s", model_id)
-            asr = Qwen3ASRModel.from_pretrained(
-                model_id,
-                dtype=dtype,
-                device_map="cuda:0" if torch.cuda.is_available() else "cpu",
-                max_inference_batch_size=self.batch_size,
-            )
-            if adapter_path:
-                from peft import PeftModel
-
-                if hasattr(asr.model, "thinker"):
-                    asr.model.thinker = PeftModel.from_pretrained(
-                        asr.model.thinker, adapter_path
-                    ).merge_and_unload()
-                else:
-                    asr.model = PeftModel.from_pretrained(asr.model, adapter_path).merge_and_unload()
-            self.asr = asr
-            return
-        except ImportError:
-            logger.info("qwen_asr not installed; using transformers AutoProcessor/AutoModel fallback.")
-
-        import transformers
-        from peft import PeftModel
-        from transformers import AutoProcessor
-
-        self._mode = "transformers"
-        self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
-        model = None
-        for cls_name in ("Qwen3ASRForConditionalGeneration", "AutoModelForMultimodalLM", "AutoModelForImageTextToText", "AutoModel"):
-            cls = getattr(transformers, cls_name, None)
-            if cls is not None:
-                try:
-                    model = cls.from_pretrained(model_id, torch_dtype=dtype, trust_remote_code=True)
-                    break
-                except (ImportError, ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
-                    logger.debug("Could not load %s: %s", cls_name, exc)
-        if model is None:
-            raise RuntimeError(f"Could not load {model_id}. Install qwen-asr.")
+        adapter_path = model_cfg.get("adapter_path")
+        logger.info("Loading Qwen3-ASR once: %s (adapter=%s)", model_cfg["model_id"], adapter_path)
+        asr = Qwen3ASRModel.from_pretrained(
+            model_cfg["model_id"],
+            dtype=_resolve_torch_dtype(model_cfg.get("dtype", "bfloat16")),
+            device_map="cuda:0" if torch.cuda.is_available() else "cpu",
+            max_inference_batch_size=self.batch_size,
+        )
         if adapter_path:
-            if hasattr(model, "thinker"):
-                model.thinker = PeftModel.from_pretrained(model.thinker, adapter_path).merge_and_unload()
+            from peft import PeftModel
+
+            if hasattr(asr.model, "thinker"):
+                asr.model.thinker = PeftModel.from_pretrained(
+                    asr.model.thinker, adapter_path
+                ).merge_and_unload()
             else:
-                model = PeftModel.from_pretrained(model, adapter_path).merge_and_unload()
-        model.to(self.device)
-        model.eval()
-        self.model = model
+                asr.model = PeftModel.from_pretrained(asr.model, adapter_path).merge_and_unload()
+        self.asr = asr
 
     def transcribe(self, dataset, suite_name: str) -> tuple[list[str], float]:
-        import torch
-
         preds: list[str] = []
         t0 = time.perf_counter()
-        if self._mode == "qwen_asr":
-            for start in tqdm(
-                range(0, len(dataset), self.batch_size),
-                desc=f"{self.name} [{suite_name}]",
-            ):
-                batch = dataset[start : start + self.batch_size]
-                audio_inputs = [(a["array"], a["sampling_rate"]) for a in batch["audio"]]
-                results = self.asr.transcribe(audio=audio_inputs, language=None)
-                preds.extend([r.text.strip() for r in results])
-            return preds, time.perf_counter() - t0
-
-        with torch.inference_mode():
-            for ex in tqdm(dataset, desc=f"{self.name} [{suite_name}]"):
-                inputs = self.processor(
-                    audio=ex["audio"]["array"],
-                    sampling_rate=ex["audio"]["sampling_rate"],
-                    return_tensors="pt",
-                ).to(self.device)
-                gen_ids = self.model.generate(**inputs, max_new_tokens=224)
-                text = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
-                preds.append(text.strip())
+        for start in tqdm(
+            range(0, len(dataset), self.batch_size),
+            desc=f"{self.name} [{suite_name}]",
+        ):
+            batch = dataset[start : start + self.batch_size]
+            audio_inputs = [(a["array"], a["sampling_rate"]) for a in batch["audio"]]
+            results = self.asr.transcribe(audio=audio_inputs, language=None)
+            preds.extend([r.text.strip() for r in results])
         return preds, time.perf_counter() - t0
 
     def close(self) -> None:
         self.asr = None
-        self.model = None
-        self.processor = None
         _release_memory()
 
 
@@ -274,8 +253,18 @@ def _create_backend(model_cfg: dict[str, Any]):
     raise ValueError(f"Unsupported backend: {backend!r}")
 
 
+@cache
+def _file_sha256(path: Path, size: int, mtime_ns: int) -> str:
+    """Hash a file once per process; size and mtime are cache keys so a replaced file is read again."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(8 * 1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def _artifact_fingerprint(path_str: str | None) -> str | None:
-    """Hash local model/adapter directory contents (size + sampled bytes) so in-place weight swaps bust cache."""
+    """Hash every file of a local model or adapter; None for a Hub id or an unset path."""
     if not path_str:
         return None
     p = Path(path_str)
@@ -285,15 +274,17 @@ def _artifact_fingerprint(path_str: str | None) -> str | None:
     files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
     for f in files:
         rel = f.name if p.is_file() else str(f.relative_to(p))
-        st = f.stat()
-        hasher.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode())
-        with f.open("rb") as fh:
-            if st.st_size <= 2 * 1024 * 1024:
-                hasher.update(fh.read())
-            else:
-                hasher.update(fh.read(1024 * 1024))
-                fh.seek(-1024 * 1024, 2)
-                hasher.update(fh.read(1024 * 1024))
+        stat = f.stat()
+        hasher.update(f"{rel}:{_file_sha256(f, stat.st_size, stat.st_mtime_ns)}\n".encode())
+    return hasher.hexdigest()[:16]
+
+
+@cache
+def _evaluation_code_hash() -> str:
+    package = Path(__file__).resolve().parents[1]
+    hasher = hashlib.sha256()
+    for name in _EVALUATION_SOURCES:
+        hasher.update((package / name).read_bytes())
     return hasher.hexdigest()[:16]
 
 
@@ -304,39 +295,24 @@ def _compute_run_fingerprint(
     ds_cfg: dict[str, Any],
     max_samples_override: int | None,
 ) -> str:
-    """Hash all evaluation-affecting settings + local weight artifacts + actual OpenCC state."""
+    """Hash everything local that can change a suite's predictions or scores.
+
+    Covered: model settings and local weight files, the dataset entry, sampling limits, normalizer
+    state, evaluation source code, and library versions. Not covered: Hub content that moves under an
+    unpinned model id, or under a dataset entry without ``revision``.
+    """
     ds_entry = (ds_cfg.get("datasets") or {}).get(suite["dataset"], {})
-    req_split = suite.get("split", "test")
-    resolved_split = (ds_entry.get("splits") or {}).get(req_split, req_split)
+    backend = model_cfg.get("backend", "whisper_hf")
     payload = {
-        "model": {
-            "backend": model_cfg.get("backend", "whisper_hf"),
-            "model_id": model_cfg.get("model_id"),
-            "model_artifact_fp": _artifact_fingerprint(model_cfg.get("model_id")),
-            "adapter_path": model_cfg.get("adapter_path"),
-            "adapter_artifact_fp": _artifact_fingerprint(model_cfg.get("adapter_path")),
-            "dtype": model_cfg.get("dtype"),
-            "language": model_cfg.get("language"),
-            "beam_size": model_cfg.get("beam_size"),
-            "batch_size": model_cfg.get("batch_size"),
-            "compute_type": model_cfg.get("compute_type"),
-            "vad_filter": model_cfg.get("vad_filter"),
-            "max_new_tokens": model_cfg.get("max_new_tokens"),
-        },
+        "model": {"backend": backend, **{k: v for k, v in model_cfg.items() if k != "name"}},
+        "artifacts": {k: _artifact_fingerprint(model_cfg.get(k)) for k in ("model_id", "adapter_path")},
         "suite": {
-            "name": suite["name"],
             "dataset": suite["dataset"],
-            "split": req_split,
-            "resolved_hf_split": resolved_split,
-            "partition_seed": int(ds_entry.get("partition_seed", 42)),
+            "dataset_entry": ds_entry,
+            "split": suite.get("split", "test"),
+            "metric": suite.get("metric", "mer"),
             "max_samples": max_samples_override or suite.get("max_samples") or ds_entry.get("max_eval_samples"),
-            "text_column": ds_entry.get("text_column"),
-            "text_column_candidates": ds_entry.get("text_column_candidates"),
-            "audio_column": ds_entry.get("audio_column"),
-            "language_filter": ds_entry.get("language_filter"),
             "sampling_rate": ds_cfg.get("sampling_rate", 16000),
-            "hf_id": ds_entry.get("hf_id"),
-            "config": ds_entry.get("config"),
             "min_duration_sec": ds_cfg.get("min_duration_sec", 0.5),
             "max_duration_sec": ds_cfg.get("max_duration_sec", 30.0),
         },
@@ -345,10 +321,27 @@ def _compute_run_fingerprint(
             "opencc_active": normalizer.opencc_active,
             "lowercase": normalizer.lowercase,
             "strip_punctuation": normalizer.strip_punctuation,
+            "strip_tags": normalizer.strip_tags,
         },
+        "code": _evaluation_code_hash(),
+        "libraries": library_versions(
+            (*_BACKEND_PACKAGES[backend], "datasets", "opencc-python-reimplemented")
+        ),
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _format_neutral_scores(
+    references: list[str], hypotheses: list[str], normalizer: TextNormalizer
+) -> dict[str, Any] | None:
+    """Scores under the format-neutral view, or None if the strict normalizer keeps case or punctuation."""
+    if not (normalizer.lowercase and normalizer.strip_punctuation and normalizer.strip_tags):
+        return None
+    view = FormatNeutralNormalizer(convert_t2s=normalizer.convert_t2s)
+    scores = evaluate_predictions(references, hypotheses, normalizer=view).to_dict()
+    keys = ("mer_pct", "cer_pct", "wer_pct", "cjk_cer_pct", "latin_wer_pct")
+    return {"spec_version": FORMAT_NEUTRAL_SPEC_VERSION, **{key: scores[key] for key in keys}}
 
 
 def _can_reuse_cached_suite(
@@ -405,7 +398,11 @@ def run_eval_config(
     datasets_cfg: dict[str, Any] | None = None,
     resume: bool = True,
 ) -> dict[str, Any]:
-    """Execute evaluation one model and one suite at a time with fingerprint-verified auto-resume."""
+    """Execute evaluation one model and one suite at a time with fingerprint-verified auto-resume.
+
+    Inference time, and so RTF, includes reading and decoding the audio of each batch.
+    """
+    validate_eval_config(cfg)
     ds_cfg = datasets_cfg or resolve_datasets_config()
     norm_cfg = cfg.get("normalizer", {})
     normalizer = TextNormalizer(
@@ -423,6 +420,8 @@ def run_eval_config(
     suites_cfg = cfg.get("eval_suites", [])
     configured_models = {m["name"] for m in cfg.get("models", [])}
     configured_suites = {s["name"] for s in suites_cfg}
+    skipped_suites: dict[str, str] = {}
+    environment = environment_record()
 
     # Drop models or suites removed from the active configuration so stale entries never linger
     for stale_model in list(results.keys()):
@@ -439,6 +438,7 @@ def run_eval_config(
                 "lowercase": normalizer.lowercase,
                 "strip_punctuation": normalizer.strip_punctuation,
             },
+            "skipped_suites": skipped_suites,
             "results": results,
         }
 
@@ -482,6 +482,10 @@ def run_eval_config(
                     datasets_cfg=ds_cfg,
                 )
                 if ds is None or len(ds) == 0:
+                    if not suite.get("optional", False):
+                        raise RuntimeError(f"Suite '{suite_name}' has no samples; set optional: true to allow that")
+                    logger.warning("Skipping optional suite '%s': no samples could be loaded.", suite_name)
+                    skipped_suites[suite_name] = "optional dataset not available"
                     continue
 
                 try:
@@ -509,11 +513,27 @@ def run_eval_config(
                     normalizer=normalizer,
                 )
                 suite_result = metrics.to_dict()
+                format_neutral = _format_neutral_scores(refs, hyps, normalizer)
                 ds_entry = (ds_cfg.get("datasets") or {}).get(suite["dataset"], {})
-                suite_result["run_fingerprint"] = run_fp
-                suite_result["dataset"] = suite["dataset"]
-                suite_result["split"] = suite.get("split", "test")
-                suite_result["text_column"] = ds_entry.get("text_column")
+                metric_key = f"{suite.get('metric', 'mer')}_pct"
+                suite_result.update({
+                    "headline": {
+                        "metric": suite.get("metric", "mer"),
+                        "strict_pct": suite_result[metric_key],
+                        "format_neutral_pct": format_neutral[metric_key] if format_neutral else None,
+                    },
+                    "format_neutral": format_neutral,
+                    "inference_sec": round(elapsed, 3),
+                    "audio_duration_sec": round(sum(durations), 3),
+                    "run_fingerprint": run_fp,
+                    "dataset": suite["dataset"],
+                    "split": suite.get("split", "test"),
+                    "text_column": ds_entry.get("text_column"),
+                    "hf_revision": ds_entry.get("revision"),
+                    "backend": model_cfg.get("backend", "whisper_hf"),
+                    "model_config": {k: v for k, v in model_cfg.items() if k != "name"},
+                    "environment": environment,
+                })
                 model_results[suite_name] = suite_result
 
                 if pred_dir is not None:

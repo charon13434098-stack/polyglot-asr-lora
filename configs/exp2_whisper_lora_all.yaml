@@ -3,7 +3,7 @@ description: "Whisper-large-v3-turbo all-linear LoRA (LoRA Without Regret) + 15%
 
 model:
   base_model_id: "openai/whisper-large-v3-turbo"
-  dtype: "bfloat16"
+  decoder_prefix: "sot_notimestamps"  # As trained: labels had no language or task token
   freeze_feature_encoder: true
   apply_spec_augment: true
   mask_time_prob: 0.05
@@ -23,21 +23,20 @@ data:
   train_sources:
     - dataset: "ascend"
       split: "train"
-      weight: 1.0
     - dataset: "switchlingua_jpn"
       split: "train"
-      weight: 1.0
-      optional: true
+      optional: true  # Gated and skipped: no Japanese-English recordings were used
+  strip_unk_labels: false  # As trained: labels kept ASCEND's literal [UNK] markers
   eval_dataset: "ascend"
   eval_split: "validation"
-  # 15% monolingual replay across ZH/JA/EN to prevent catastrophic forgetting
+  # 15% of utterances, roughly 43% of audio time (FLEURS clips are much longer than ASCEND's)
   replay_ratio: 0.15
   replay_sources:
-    - dataset: "fleurs_zh"
+    - dataset: "fleurs_zh_spaced"
       split: "train"
-    - dataset: "fleurs_ja"
+    - dataset: "fleurs_ja_spaced"
       split: "train"
-    - dataset: "fleurs_en"
+    - dataset: "fleurs_en_spaced"
       split: "train"
   max_label_length: 256
 

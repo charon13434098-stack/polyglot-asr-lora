@@ -7,13 +7,33 @@ import io
 import logging
 import os
 import random
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from polyglot_asr.config import resolve_datasets_config
+from polyglot_asr.config import reject_unknown_keys, resolve_datasets_config
+from polyglot_asr.metrics.normalizer import count_unk_markers, strip_unk_markers
 
 logger = logging.getLogger(__name__)
+
+# Converted copy that the Hub keeps for datasets published as a loading script.
+PARQUET_REVISION = "refs/convert/parquet"
+
+
+class DatasetSchemaError(ValueError):
+    """A dataset lacks the columns or values its configuration entry relies on.
+
+    Unlike a gated or unreachable repository, this is never skipped for an ``optional`` source.
+    """
+
+
+# `description`, `role`, and `gated` document an entry; the loader acts on the others.
+_DATASET_KEYS = frozenset({
+    "hf_id", "config", "revision", "description", "role", "gated",
+    "text_column", "text_column_candidates", "audio_column", "language_filter", "splits",
+    "max_train_samples", "max_eval_samples", "partition_seed", "allow_unreadable_audio",
+})
 
 
 @dataclass
@@ -30,6 +50,8 @@ class DatasetSpec:
     max_train_samples: int | None = None
     max_eval_samples: int | None = None
     partition_seed: int = 42
+    revision: str | None = None
+    allow_unreadable_audio: bool = False
 
 
 def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> DatasetSpec:
@@ -38,6 +60,7 @@ def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> D
     if name not in entries:
         raise KeyError(f"Unknown dataset '{name}'. Available: {sorted(entries.keys())}")
     raw = entries[name]
+    reject_unknown_keys(raw, _DATASET_KEYS, f"Dataset entry '{name}'")
     return DatasetSpec(
         name=name,
         hf_id=raw["hf_id"],
@@ -51,6 +74,8 @@ def get_dataset_spec(name: str, datasets_cfg: dict[str, Any] | None = None) -> D
         max_train_samples=raw.get("max_train_samples"),
         max_eval_samples=raw.get("max_eval_samples"),
         partition_seed=int(raw.get("partition_seed", 42)),
+        revision=raw.get("revision"),
+        allow_unreadable_audio=bool(raw.get("allow_unreadable_audio", False)),
     )
 
 
@@ -149,8 +174,10 @@ def _extract_recording_and_text_ids(
     return unique_ids, text_ids
 
 
-def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
-    """Read audio duration from compressed header without decoding PCM samples into RAM."""
+def _header_duration_sec(audio_entry: Any) -> float | None:
+    """Read audio duration from the compressed header without decoding PCM; None if unreadable."""
+    if not isinstance(audio_entry, dict):
+        return None
     raw_bytes = audio_entry.get("bytes")
     path = audio_entry.get("path")
     if raw_bytes or (path and os.path.exists(path)):
@@ -172,7 +199,7 @@ def _header_duration_sec(audio_entry: dict[str, Any]) -> float:
     sr = audio_entry.get("sampling_rate")
     if arr is not None and sr:
         return float(len(arr)) / float(sr)
-    return 0.0
+    return None
 
 
 def extract_duration_without_decoding(
@@ -197,37 +224,40 @@ def extract_duration_without_decoding(
         except (TypeError, ValueError):
             pass
 
-    audio_entry = example.get(audio_col)
-    if isinstance(audio_entry, dict):
-        return _header_duration_sec(audio_entry)
-    return 0.0
+    return _header_duration_sec(example.get(audio_col)) or 0.0
 
 
-def _load_hf_dataset_safe(hf_id: str, config: str | None, split: str, token: str | None):
+def _load_hf_dataset_safe(
+    hf_id: str,
+    config: str | None,
+    split: str,
+    token: str | None,
+    revision: str | None = None,
+):
     """Load HF dataset cleanly, supporting both parquet-native and script-based repos."""
     from datasets import load_dataset
 
+    args = (hf_id, config) if config else (hf_id,)
     kwargs: dict[str, Any] = {"split": split}
     if token:
         kwargs["token"] = token
+    if revision:
+        kwargs["revision"] = revision
 
     try:
-        if config:
-            return load_dataset(hf_id, config, **kwargs)
-        return load_dataset(hf_id, **kwargs)
+        return load_dataset(*args, **kwargs)
     except Exception as exc:
         msg = str(exc)
-        # Handle datasets>=4.0 error on legacy script datasets (e.g., google/fleurs)
-        if "Dataset scripts are no longer supported" in msg or "trust_remote_code" in msg:
-            logger.warning(
-                "Falling back to parquet revision 'refs/convert/parquet' for %s (%s)",
-                hf_id,
-                config,
-            )
-            if config:
-                return load_dataset(hf_id, config, revision="refs/convert/parquet", **kwargs)
-            return load_dataset(hf_id, revision="refs/convert/parquet", **kwargs)
-        raise
+        # datasets>=4.0 refuses legacy script datasets (e.g., google/fleurs)
+        if "Dataset scripts are no longer supported" not in msg and "trust_remote_code" not in msg:
+            raise
+        if revision:
+            raise RuntimeError(
+                f"'{hf_id}' at pinned revision '{revision}' needs a loading script this version of "
+                f"`datasets` cannot run. Pin '{PARQUET_REVISION}' or one of its commits instead."
+            ) from exc
+        logger.warning("Falling back to revision '%s' for %s (%s)", PARQUET_REVISION, hf_id, config)
+        return load_dataset(*args, revision=PARQUET_REVISION, **kwargs)
 
 
 def load_asr_split(
@@ -237,8 +267,14 @@ def load_asr_split(
     seed: int = 42,
     optional: bool = False,
     datasets_cfg: dict[str, Any] | None = None,
+    strip_unk_labels: bool = False,
 ):
-    """Load and standardize an ASR split to (audio [lazy 16kHz], text, duration, source) without RAM spikes."""
+    """Load and standardize an ASR split to (audio [lazy 16kHz], text, duration, source) without RAM spikes.
+
+    ``optional`` tolerates a source that cannot be downloaded (for example a gated repository, which
+    returns None) or that has no usable utterance. Without it both are errors.
+    ``strip_unk_labels`` removes literal ``[UNK]`` markers from the transcripts, for training labels.
+    """
     from datasets import Audio
 
     cfg = datasets_cfg or resolve_datasets_config()
@@ -264,6 +300,7 @@ def load_asr_split(
                         spec.hf_id,
                         config_name=spec.config,
                         token=token,
+                        revision=spec.revision,
                     )
                 )
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
@@ -279,7 +316,7 @@ def load_asr_split(
                         f"Dataset '{dataset_name}' lacks 'train' split for deterministic 3-way partition: "
                         f"available={sorted(available_splits)}"
                     )
-                full = _load_hf_dataset_safe(spec.hf_id, spec.config, "train", token)
+                full = _load_hf_dataset_safe(spec.hf_id, spec.config, "train", token, spec.revision)
                 full = _disable_audio_decoding(full, spec.audio_column)
                 if spec.language_filter:
                     full = _filter_by_language(full, spec.language_filter)
@@ -289,9 +326,11 @@ def load_asr_split(
                 )
                 ds = full.select(part_indices)
             else:
-                ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
+                ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token, spec.revision)
         else:
-            ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token)
+            ds = _load_hf_dataset_safe(spec.hf_id, spec.config, hf_split, token, spec.revision)
+    except DatasetSchemaError:
+        raise
     except Exception as exc:
         if optional:
             logger.warning(
@@ -331,19 +370,43 @@ def load_asr_split(
 
     # Build lightweight metadata columns purely in Python without copying audio blobs
     texts = [str(t or "").strip() for t in ds[text_col]]
+    if strip_unk_labels:
+        marked = sum(1 for text in texts if count_unk_markers(text))
+        texts = [strip_unk_markers(text) for text in texts]
+        logger.info("Removed [UNK] markers from %d '%s' transcripts", marked, dataset_name)
     if has_duration_col:
         durations = [float(d or 0.0) for d in ds["duration"]]
     elif has_num_samples_col:
         durations = [float(ns or 0.0) / float(sr) for ns in ds["num_samples"]]
     else:
-        durations = [_header_duration_sec(a) if isinstance(a, dict) else 0.0 for a in ds[audio_col]]
+        header_durations = [_header_duration_sec(a) for a in ds[audio_col]]
+        unreadable = [sid for sid, dur in zip(sample_ids, header_durations) if dur is None]
+        if unreadable:
+            problem = (
+                f"{len(unreadable)}/{len(ds)} audio headers of '{dataset_name}' ({split}) cannot be read, "
+                f"e.g. {unreadable[:3]}"
+            )
+            if not spec.allow_unreadable_audio:
+                raise DatasetSchemaError(
+                    f"{problem}. Set `allow_unreadable_audio: true` on the dataset entry to drop them."
+                )
+            logger.warning("%s. Dropping them.", problem)
+        durations = [dur or 0.0 for dur in header_durations]
 
-    keep_indices = [
-        idx
-        for idx, (txt, dur) in enumerate(zip(texts, durations))
-        if txt and (min_dur <= dur <= max_dur)
-    ]
+    keep_indices: list[int] = []
+    dropped: Counter[str] = Counter()
+    for idx, (txt, dur) in enumerate(zip(texts, durations)):
+        if not txt:
+            dropped["empty text"] += 1
+        elif not (min_dur <= dur <= max_dur):
+            dropped["too long" if dur > max_dur else "too short"] += 1
+        else:
+            keep_indices.append(idx)
 
+    if not keep_indices and not optional:
+        raise ValueError(
+            f"'{dataset_name}' ({split}) has no usable utterance: read {len(ds)}, dropped {dict(dropped)}"
+        )
     if len(keep_indices) < len(ds):
         ds = ds.select(keep_indices)
         texts = [texts[i] for i in keep_indices]
@@ -367,13 +430,14 @@ def load_asr_split(
     # Re-enable lazy 16kHz decoding ONLY after filtering so audio decodes on-the-fly per batch
     ds = ds.cast_column("audio", Audio(sampling_rate=sr, decode=True))
     logger.info(
-        "Prepared '%s' (%s, col=%s): %d/%d utterances kept (filtered=%d, lazy 16kHz decoding)",
+        "Prepared '%s' (%s, col=%s): kept %d of %d utterances (sampled=%d, dropped=%s, lazy 16kHz decoding)",
         dataset_name,
         split,
         text_col,
         len(ds),
         raw_count,
-        raw_count - len(ds),
+        len(ds) + sum(dropped.values()),
+        dict(dropped) or 0,
     )
     return ds
 
@@ -395,7 +459,9 @@ def _filter_by_language(ds, allowed_tags: list[str]):
             lang_col = cand
             break
     if lang_col is None:
-        return ds
+        raise DatasetSchemaError(
+            f"language_filter={allowed_tags} is set, but no language column exists in {ds.column_names}"
+        )
 
     vals = ds[lang_col]
     keep = [
@@ -403,4 +469,8 @@ def _filter_by_language(ds, allowed_tags: list[str]):
         for idx, v in enumerate(vals)
         if any(tag in str(v or "").lower().strip() for tag in allowed)
     ]
+    if not keep:
+        raise DatasetSchemaError(
+            f"language_filter={allowed_tags} matches none of {len(vals)} rows in column '{lang_col}'"
+        )
     return ds.select(keep)

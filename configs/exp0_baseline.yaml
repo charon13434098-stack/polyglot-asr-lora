@@ -7,7 +7,7 @@ models:
     model_id: "openai/whisper-large-v3-turbo"
     dtype: "bfloat16"
     batch_size: 16
-    language: null  # Auto-detect (critical for code-switching; never force single language)
+    language: null  # Detect the language per utterance instead of forcing one
 
   - name: "qwen3-asr-0.6b-zero-shot"
     backend: "qwen3_asr"
@@ -24,7 +24,9 @@ eval_suites:
     dataset: "switchlingua_jpn"
     split: "test"
     metric: "mer"
-    optional: true  # Gracefully skipped if gated HF access not enabled
+    optional: true  # Gated; listed under skipped_suites when access is not granted
+  # Runs archived before exp5c were scored online against the *_spaced entries (FLEURS `transcription`).
+  # docs/audit_summary.json scores every archived run against both transcripts.
   - name: "fleurs_zh_test"
     dataset: "fleurs_zh"
     split: "test"
